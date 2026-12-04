@@ -21,7 +21,7 @@ def test_resource_and_prompt():
 
 def test_catalog_without_device():
     content, structured = asyncio.run(server.mcp.call_tool("tool_catalog", {}))
-    assert structured["version"] == "2.1.0"
+    assert structured["version"] == "2.2.0"
 
 
 def test_unknown_workflow_rejected_by_mcp_before_handler(monkeypatch):

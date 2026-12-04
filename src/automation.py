@@ -60,12 +60,31 @@ def enrich_nodes(nodes: list) -> list:
     return nodes
 
 
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def sanitize_ui_xml(xml: str) -> str:
+    """Strip illegal XML 1.0 control chars / lone surrogates and trailing noise."""
+    if not xml:
+        return xml
+    start = xml.find("<?xml")
+    if start == -1:
+        start = xml.find("<hierarchy")
+    if start > 0:
+        xml = xml[start:]
+    end = xml.rfind("</hierarchy>")
+    if end != -1:
+        xml = xml[: end + len("</hierarchy>")]
+    return _ILLEGAL_XML_RE.sub("", xml)
+
+
 class AutomationMixin:
     def init_automation(self):
         self._snapshots = OrderedDict()
         self._current_snapshot = None
         self._ui_dirty = True
         self._screen_size_known = False
+        self._last_rotation = None
         self._workflow_guard = threading.Lock()
         self._active_workflow = None
         self._workflow_history = OrderedDict()
@@ -73,42 +92,65 @@ class AutomationMixin:
     def invalidate_ui(self):
         self._ui_dirty = True
 
+    def _safe_foreground(self) -> dict:
+        try:
+            return self.foreground()
+        except Exception:
+            return {}
+
     def _read_hierarchy(self) -> tuple[str, str, dict]:
         d = self.u2
         if d is not None:
             try:
                 xml = d.dump_hierarchy(compressed=False)
                 if xml and "<hierarchy" in xml:
-                    try:
-                        # u2.app_current() may call `dumpsys activity top`, which
-                        # blocks while the foreground app serializes its full view
-                        # tree. Use the small activity-manager state dump instead.
-                        current = self.foreground()
-                    except Exception:
-                        current = {}
-                    return xml, "uiautomator2", current
+                    # u2.app_current() may call `dumpsys activity top`, which
+                    # blocks while the foreground app serializes its full view
+                    # tree. Use the small activity-manager state dump instead.
+                    return xml, "uiautomator2", self._safe_foreground()
             except Exception:
                 self.reset_u2()
         # /dev/tty is not available on all ROMs. Use a unique temporary file.
-        path = f"/data/local/tmp/mcp_ui_{uuid.uuid4().hex}.xml"
+        # Retry with --compressed + root if the standard dump fails (e.g. idle
+        # state or protected window on Android 15/16 ROMs).
         from shlex import quote
-        cmd = (
-            f"uiautomator dump {quote(path)} >/dev/null && cat {quote(path)}; "
-            f"rc=$?; rm -f {quote(path)}; exit $rc"
+        last_result = None
+        for compressed, use_root in ((False, False), (True, True)):
+            path = f"/data/local/tmp/mcp_ui_{uuid.uuid4().hex}.xml"
+            flag = "--compressed " if compressed else ""
+            cmd = (
+                f"uiautomator dump {flag}{quote(path)} >/dev/null && cat {quote(path)}; "
+                f"rc=$?; rm -f {quote(path)}; exit $rc"
+            )
+            r = self.shell_result(cmd, root=use_root, timeout=15, max_bytes=8 * 1024 * 1024)
+            last_result = r
+            if r.success and not r.truncated and "<hierarchy" in r.text:
+                raw = sanitize_ui_xml(r.text)
+                return raw, "adb_root" if use_root else "adb", self._safe_foreground()
+        raise AutomationError(
+            "Unable to read UI hierarchy",
+            "UI_UNAVAILABLE",
+            result=last_result.as_dict() if last_result else {},
         )
-        r = self.shell_result(cmd, timeout=15, max_bytes=8 * 1024 * 1024)
-        if not r.success or r.truncated or "<hierarchy" not in r.text:
-            raise AutomationError("Unable to read UI hierarchy", "UI_UNAVAILABLE", result=r.as_dict())
-        return r.text[r.text.find("<?xml") if "<?xml" in r.text else r.text.find("<hierarchy"):], "adb", self.foreground()
 
     def _capture_ui(self) -> dict:
         t0 = time.monotonic()
         xml, engine, current = self._read_hierarchy()
+        xml = sanitize_ui_xml(xml)
         try:
             root = ET.fromstring(xml)
         except ET.ParseError as exc:
             self.invalidate_ui()
             raise AutomationError(f"Malformed UI XML: {exc}", "UI_PARSE_ERROR") from exc
+        rot_raw = root.attrib.get("rotation")
+        rotation = int(rot_raw) if isinstance(rot_raw, str) and rot_raw.isdigit() else None
+        if rotation is not None:
+            prev_rot = getattr(self, "_last_rotation", None)
+            if prev_rot is not None and (prev_rot % 2) != (rotation % 2):
+                w, h = self._screen_size
+                self._screen_size = (h, w)
+                self._screen_size_known = False
+            self._last_rotation = rotation
         nodes = []
 
         def walk(element, path="0", parent=None):
@@ -155,6 +197,7 @@ class AutomationMixin:
         snapshot = {
             "success": True, "snapshot_id": digest, "engine": engine,
             "current_package": current.get("package", ""), "current_activity": current.get("activity", ""),
+            "rotation": rotation,
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
             "elements": nodes, "xml": xml,
         }
@@ -291,7 +334,8 @@ class AutomationMixin:
                 self._cm = None
         return self._cm
 
-    def learn(self, budget=2, settle_ms=250, allow_restore=True) -> dict:
+    def learn(self, budget=2, settle_ms=250, allow_restore=True,
+              allow_soft_deny=False, allow_nav=False) -> dict:
         """Probe unlabeled controls, record what each one actually caused, persist it.
 
         This is how the agent learns apps whose controls the OS refuses to name.
@@ -309,9 +353,18 @@ class AutomationMixin:
         for _ in range(max(1, min(int(budget), 5))):
             before = self._capture_ui()
             package, activity = before["current_package"], before["current_activity"]
+            screen_size = tuple(self._screen_size)
             controls = engine.describe_screen(
-                before["elements"], tuple(self._screen_size))["controls"]
-            target = _probe.choose_probe_target(controls, memory)
+                before["elements"], screen_size)["controls"]
+            target = _probe.choose_probe_target(
+                controls,
+                memory,
+                package=package,
+                activity=activity,
+                screen_size=screen_size,
+                allow_soft_deny=allow_soft_deny,
+                allow_nav=allow_nav,
+            )
             if not target:
                 rounds.append({"skipped": True, "reason": "no probe-worthy control left on this screen"})
                 break
@@ -320,9 +373,26 @@ class AutomationMixin:
                 rounds.append({"skipped": True, "reason": "target disappeared before probing"})
                 break
             node = before["elements"][index]
-            allowed, reason = _probe.is_safe_to_probe(node, package, set())
+            probe_control = {
+                **node,
+                **{
+                    k: target[k]
+                    for k in ("role", "label", "label_source", "semantic_key", "region",
+                              "interactive_source", "needs_probe", "actions")
+                    if k in target
+                },
+            }
+            allowed, reason = _probe.is_safe_to_probe(
+                probe_control,
+                package,
+                set(),
+                allow_soft_deny=allow_soft_deny,
+                allow_nav=allow_nav,
+            )
             if not allowed:
-                memory.record(package, activity, node, {"kind": "refused", "summary": reason})
+                memory.record(package, activity, probe_control,
+                              {"kind": "refused", "summary": reason},
+                              screen_size=screen_size)
                 rounds.append({"skipped": target.get("semantic_key"), "reason": reason})
                 continue
             self._click_coordinates(*node["center"])
@@ -332,15 +402,16 @@ class AutomationMixin:
             effect = _probe.diff_screens(before, after)
             sentence = _probe.summarize_effect(effect)
             try:
-                _probe.record_round(before, node, after, memory)
+                _probe.record_round(before, probe_control, after, memory, screen_size=screen_size)
             except Exception:
-                memory.record(package, activity, node, effect)
+                memory.record(package, activity, probe_control, effect, screen_size=screen_size)
+            kind = effect.get("classification") or effect.get("kind")
             rounds.append({"semantic_key": target.get("semantic_key"),
-                           "label": node.get("label") or "", "effect": sentence,
-                           "kind": effect.get("classification") or effect.get("kind")})
-            if allow_restore and (effect.get("classification") or effect.get("kind")) == "navigation":
-                # A probe that navigated should put the screen back, or the next
-                # round would learn the wrong screen.
+                           "label": probe_control.get("label") or "", "effect": sentence,
+                           "kind": kind})
+            if allow_restore and kind in ("navigation", "dialog_appeared"):
+                # A probe that navigated or opened a modal should restore the
+                # original screen, or the next round would learn the wrong one.
                 try:
                     self.press("BACK")
                     time.sleep(0.35)
@@ -349,7 +420,7 @@ class AutomationMixin:
         return {"success": True, "rounds": rounds, "memory": memory.stats()}
 
     def act(self, action="tap", selector=None, value="", x=None, y=None, direction="up",
-            duration_ms=None, wait_timeout=3.0, observe=True) -> dict:
+            duration_ms=None, wait_timeout=3.0, observe=True, press_enter=False, settle_ms=0) -> dict:
         """One human-shaped verb: do the thing, then report what changed.
 
         Efficiency contract: the comparison baseline is the snapshot still cached
@@ -365,8 +436,14 @@ class AutomationMixin:
         if action in repeatable:
             if x is not None and y is not None:
                 if action in ("set_text", "append_text", "clear"):
+                    self._click_coordinates(int(x), int(y))
                     result = self.input_text_fast(
-                        value, clear_first=action != "append_text", return_ui_after=False)
+                        value if action != "clear" else "",
+                        clear_first=action != "append_text",
+                        press_enter=press_enter,
+                        return_ui_after=False,
+                    )
+                    result["coords"] = [int(x), int(y)]
                 else:
                     self._click_coordinates(int(x), int(y), action,
                                             int(duration_ms) if duration_ms else 600)
@@ -374,12 +451,48 @@ class AutomationMixin:
             elif selector is not None:
                 result = self.element_action(
                     selector, action, value, wait_timeout, False,
-                    int(duration_ms) if duration_ms else 600)
+                    int(duration_ms) if duration_ms else 600, press_enter=press_enter)
             else:
                 raise ValueError("act requires a selector or explicit x/y coordinates")
         elif action == "scroll":
-            result = self.swipe_screen(direction, duration_ms=int(duration_ms) if duration_ms else 300,
-                                       return_ui_after=False)
+            swipe_dur = int(duration_ms) if duration_ms else 300
+            if selector is not None:
+                node = self.resolve_selector(selector, timeout=wait_timeout)
+                left, top, right, bottom = node["bounds"]
+                bw, bh = right - left, bottom - top
+                mx, my = (left + right) // 2, (top + bottom) // 2
+                dx, dy = max(1, int(bw * 0.35)), max(1, int(bh * 0.35))
+                if direction == "up":
+                    pts = (mx, my + dy, mx, my - dy)
+                elif direction == "down":
+                    pts = (mx, my - dy, mx, my + dy)
+                elif direction == "left":
+                    pts = (mx + dx, my, mx - dx, my)
+                elif direction == "right":
+                    pts = (mx - dx, my, mx + dx, my)
+                else:
+                    raise ValueError("direction must be up/down/left/right")
+                result = self.swipe_screen(
+                    direction, x1=pts[0], y1=pts[1], x2=pts[2], y2=pts[3],
+                    duration_ms=swipe_dur, return_ui_after=False,
+                )
+                result["element"] = node
+            elif x is not None and y is not None:
+                w, h = self._screen_size
+                dx, dy = int(w * 0.3), int(h * 0.3)
+                sx, sy = int(x), int(y)
+                offsets = {"up": (0, -dy), "down": (0, dy), "left": (-dx, 0), "right": (dx, 0)}
+                if direction not in offsets:
+                    raise ValueError("direction must be up/down/left/right")
+                ox, oy = offsets[direction]
+                ex = max(0, min(w - 1, sx + ox))
+                ey = max(0, min(h - 1, sy + oy))
+                result = self.swipe_screen(
+                    direction, x1=sx, y1=sy, x2=ex, y2=ey,
+                    duration_ms=swipe_dur, return_ui_after=False,
+                )
+            else:
+                result = self.swipe_screen(direction, duration_ms=swipe_dur, return_ui_after=False)
         elif action == "key":
             result = self.press(value or "BACK")
         else:
@@ -389,6 +502,8 @@ class AutomationMixin:
 
         if not observe:
             return result
+        if settle_ms:
+            time.sleep(max(0, min(int(settle_ms), 5000)) / 1000)
         after = self._capture_ui()
         effect, sentence = None, ""
         try:
@@ -430,7 +545,8 @@ class AutomationMixin:
         if memory is not None:
             try:
                 controls = memory.annotate(snapshot["current_package"],
-                                           snapshot["current_activity"], controls)
+                                           snapshot["current_activity"], controls,
+                                           screen_size=tuple(self._screen_size))
                 learned = sum(1 for c in controls if c.get("learned_effect"))
                 if learned:
                     model["learned_controls"] = learned
@@ -612,17 +728,21 @@ class AutomationMixin:
                     pass
         d = self.u2
         if d is not None:
-            if action == "long_click":
-                d.long_click(x, y, duration=duration_ms / 1000)
-            elif action == "double_click":
-                d.double_click(x, y, duration=0.1)
-            else:
-                d.click(x, y)
-        else:
-            cmd = f"input swipe {int(x)} {int(y)} {int(x)} {int(y)} {int(duration_ms)}" if action == "long_click" else f"input tap {int(x)} {int(y)}"
-            if action == "double_click":
-                cmd += "; " + cmd
-            self.require_shell(cmd)
+            try:
+                if action == "long_click":
+                    d.long_click(x, y, duration=duration_ms / 1000)
+                elif action == "double_click":
+                    d.double_click(x, y, duration=0.1)
+                else:
+                    d.click(x, y)
+                self.invalidate_ui()
+                return
+            except Exception:
+                self.reset_u2()
+        cmd = f"input swipe {int(x)} {int(y)} {int(x)} {int(y)} {int(duration_ms)}" if action == "long_click" else f"input tap {int(x)} {int(y)}"
+        if action == "double_click":
+            cmd += "; " + cmd
+        self.require_shell(cmd)
         self.invalidate_ui()
 
     def element_action(self, selector: Selector, action="tap", value="", timeout=3, return_ui=False,
@@ -675,6 +795,11 @@ class AutomationMixin:
                 return {"success": False, "error": label}
             self._click_coordinates(cx, cy)
         d = self.u2
+        if d is None and getattr(self, "_u2_retry_at", 0) > time.monotonic():
+            # Inputting Unicode/clearing needs u2; try one immediate reconnect
+            # instead of waiting out the 15s backoff window.
+            self.reset_u2()
+            d = self.u2
         if d is None:
             # ADB input text does not support arbitrary Unicode. Never pretend a paste
             # succeeded when no clipboard/IME transport is available.
@@ -693,14 +818,19 @@ class AutomationMixin:
                     raise RuntimeError("UIAutomator rejected setText")
                 method = "uiautomator2_setText"
             except Exception:
-                orig_ime = self.require_shell("settings get secure default_input_method").strip()
+                orig_ime_res = self.shell_result("settings get secure default_input_method", timeout=5)
+                orig_ime = orig_ime_res.text.strip() if orig_ime_res.success else ""
                 try:
                     d.send_keys(text, clear=clear_first)
                 except Exception as exc:
+                    self.reset_u2()
                     return {"success": False, "error": f"Unicode input failed: {exc}"}
                 finally:
                     from shlex import quote
-                    if orig_ime and orig_ime != "null":
+                    low_ime = orig_ime.lower()
+                    if orig_ime and low_ime != "null" and not any(
+                        tok in low_ime for tok in ("uiautomator", "fastinput", "whatinput")
+                    ):
                         self.shell_result("ime set " + quote(orig_ime), timeout=5)
                 method = "uiautomator2_ime"
         self.invalidate_ui()
@@ -735,28 +865,27 @@ class AutomationMixin:
         return {"success": True, "key": key}
 
     def swipe_screen(self, direction="up", scale=0.6, x1=None, y1=None, x2=None, y2=None,
-                     duration_ms=300, scroll_to_text=None, max_scrolls=5, return_ui_after=False):
+                     duration_ms=300, scroll_to_text=None, max_scrolls=5, return_ui_after=False,
+                     tap_when_found=False):
         if direction not in ("up", "down", "left", "right"):
             raise ValueError("direction must be up/down/left/right")
         if not 0 < scale <= 0.9 or not 1 <= duration_ms <= 10000 or not 0 <= max_scrolls <= 100:
             raise ValueError("invalid swipe scale/duration/max_scrolls")
-        d = self.u2
-        if d is not None:
-            # Refresh the display size only when we do not already know it; a
-            # window_size round trip costs several hundred ms and the geometry
-            # does not change between calls on a single device.
-            if not getattr(self, "_screen_size_known", False):
+        if not getattr(self, "_screen_size_known", False):
+            d = self.u2
+            if d is not None:
                 try:
                     self._screen_size = tuple(d.window_size())
                     self._screen_size_known = True
                 except Exception:
-                    pass
-        else:
+                    self.reset_u2()
             if not getattr(self, "_screen_size_known", False):
-                m = re.findall(r"(\d+)x(\d+)", self.require_shell("wm size"))
-                if m:
-                    self._screen_size = tuple(map(int, m[-1]))
-                    self._screen_size_known = True
+                wm = self.shell_result("wm size", timeout=5)
+                if wm.success:
+                    m = re.findall(r"(\d+)x(\d+)", wm.text)
+                    if m:
+                        self._screen_size = tuple(map(int, m[-1]))
+                        self._screen_size_known = True
         w, h = self._screen_size
         cx, cy = w // 2, h // 2
         dx, dy = int(w * scale / 2), int(h * scale / 2)
@@ -769,15 +898,39 @@ class AutomationMixin:
         count = 0
         last_id = None
         limit = max_scrolls if scroll_to_text else 1
+        needle = scroll_to_text.casefold() if scroll_to_text else None
         while True:
-            if scroll_to_text:
-                found = self.find_elements(Selector(text_contains=scroll_to_text))
-                if found["count"]:
-                    return {"success": True, "found": True, "scrolls_performed": count, "elements": found["elements"]}
-                if count >= limit or last_id == found["snapshot_id"]:
+            if needle is not None:
+                snapshot = self._capture_ui()
+                matches = [
+                    n for n in snapshot["elements"]
+                    if any(
+                        needle in str(n.get(field) or "").casefold()
+                        for field in ("text", "desc", "hint", "label")
+                    )
+                ]
+                if matches:
+                    out = {
+                        "success": True, "found": True, "scrolls_performed": count,
+                        "snapshot_id": snapshot["snapshot_id"], "elements": matches,
+                    }
+                    if tap_when_found:
+                        target = next(
+                            (n for n in matches if n.get("enabled", True) and n.get("clickable")),
+                            next((n for n in matches if n.get("enabled", True)), matches[0]),
+                        )
+                        self._click_coordinates(*target["center"])
+                        out["tapped"] = True
+                        out["tapped_element"] = target
+                        out["coords"] = target["center"]
+                    if return_ui_after:
+                        out["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
+                    return out
+                if count >= limit or last_id == snapshot["snapshot_id"]:
                     return {"success": False, "found": False, "scrolls_performed": count,
+                            "snapshot_id": snapshot["snapshot_id"],
                             "error": "Target not found before scroll limit/end of content"}
-                last_id = found["snapshot_id"]
+                last_id = snapshot["snapshot_id"]
             if count >= limit:
                 break
             native = self.native_input()
@@ -941,7 +1094,11 @@ class AutomationMixin:
             if s.action == "key":
                 return self.press(s.key)
             if s.action == "swipe":
-                return self.swipe_screen(s.direction, s.scale, duration_ms=s.duration_ms, return_ui_after=False)
+                return self.swipe_screen(
+                    s.direction, s.scale, duration_ms=s.duration_ms,
+                    scroll_to_text=s.scroll_to_text, max_scrolls=s.max_scrolls,
+                    tap_when_found=s.tap_when_found, return_ui_after=False,
+                )
             if s.action in ("wait", "assert"):
                 return self.wait_condition(s.condition, timeout=timeout if s.action == "wait" else 0, cancel=cancel)
             if s.action == "shell":

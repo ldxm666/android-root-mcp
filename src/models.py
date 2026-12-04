@@ -96,6 +96,9 @@ class WorkflowStep(StrictModel):
     direction: Literal["up", "down", "left", "right"] = "up"
     scale: float = Field(default=0.6, gt=0, le=0.9)
     duration_ms: int = Field(default=300, ge=1, le=10000)
+    scroll_to_text: Optional[str] = Field(default=None, max_length=1000)
+    max_scrolls: int = Field(default=5, ge=0, le=100)
+    tap_when_found: bool = False
     command: str = Field(default="", max_length=100000)
     root: bool = False
     condition: Optional[Condition] = None

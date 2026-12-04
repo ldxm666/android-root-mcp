@@ -5,7 +5,7 @@ from typing import Any, Optional
 from .models import Condition, FormField, Selector, ShellCommand, Workflow
 
 CAPABILITIES = {
-    "version": "2.1.0",
+    "version": "2.2.0",
     "ui": ["ui_snapshot", "ui_describe", "ui_query", "find_elements", "element_action",
            "act", "wait_for_condition", "fill_form", "perform_gesture"],
     "learning": ["learn"],
@@ -46,9 +46,12 @@ def register_extended_tools(mcp, controller, tool):
         return controller.device_connection(action, serial, address, pairing_code)
 
     @tool
-    def device_doctor(initialize_u2: bool = False) -> dict[str, Any]:
-        """Probe actual Root UID, ROM/SDK, installed command/dependency capabilities. initialize_u2 starts the UIAutomator2 helper and resets a failed connection."""
-        return controller.doctor(initialize_u2)
+    def device_doctor(initialize_u2: bool = False, start_native_input: bool = False,
+                      cleanup_forwards: bool = False) -> dict[str, Any]:
+        """Probe actual Root UID, ROM/SDK, reverse-engineering env (LSPosed/KSU/Frida), native input daemon and dependency capabilities. initialize_u2 resets/connects UIAutomator2; start_native_input auto-deploys & starts pfdaemon (/dev/input root fast tap/swipe); cleanup_forwards removes stale pfdaemon ADB port forwards."""
+        return controller.doctor(initialize_u2=initialize_u2,
+                                 start_native_input=start_native_input,
+                                 cleanup_forwards=cleanup_forwards)
 
     @tool
     def ui_snapshot(only_interactive: bool = True, keyword: str = "", max_elements: int = 100,
@@ -70,26 +73,31 @@ def register_extended_tools(mcp, controller, tool):
     def act(action: str = "tap", selector: Optional[Selector] = None, value: str = "",
             x: Optional[int] = None, y: Optional[int] = None, direction: str = "up",
             duration_ms: Optional[int] = None, wait_timeout: float = 3.0,
-            observe: bool = True) -> dict[str, Any]:
-        """One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y. Returns `effect`, a plain sentence describing what actually happened (navigation, dialog appeared, list scrolled, no visible change) plus the new snapshot_id, so you do NOT need a follow-up perceive call. Set observe=false for tight loops where you will observe later yourself."""
+            observe: bool = True, press_enter: bool = False, settle_ms: int = 0) -> dict[str, Any]:
+        """One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y; `scroll` and `key` also work without a selector (and `scroll` with a selector scrolls inside that container's bounds). Set press_enter=true for search/submit after text input; optional settle_ms waits before observing animations. Returns `effect`, a plain sentence describing what actually happened plus the new snapshot_id."""
         if not 0 <= wait_timeout <= 300:
             raise ValueError("wait_timeout must be in 0..300")
         if duration_ms is not None and not 1 <= duration_ms <= 10000:
             raise ValueError("duration_ms must be in 1..10000")
-        if selector is None and not (x is not None and y is not None) and action != "key":
-            raise ValueError("act needs a selector, explicit x/y, or action='key'")
+        if not 0 <= settle_ms <= 5000:
+            raise ValueError("settle_ms must be in 0..5000")
+        if selector is None and not (x is not None and y is not None) and action not in ("key", "scroll"):
+            raise ValueError("act needs a selector, explicit x/y, or action in ('key', 'scroll')")
         return controller.act(action=action, selector=selector, value=value, x=x, y=y,
                               direction=direction, duration_ms=duration_ms,
-                              wait_timeout=wait_timeout, observe=observe)
+                              wait_timeout=wait_timeout, observe=observe,
+                              press_enter=press_enter, settle_ms=settle_ms)
 
     @tool
-    def learn(budget: int = 2, settle_ms: int = 250, allow_restore: bool = True) -> dict[str, Any]:
-        """Teach the agent what an app's unnamed controls DO, by probing and remembering. Many apps expose no label for their buttons (measured: 56.7% of tappable controls carry no text/description/id, and some apps report no clickable flag at all), so the only honest way to learn them is to act and observe. This taps one unknown control at a time, diffs the screen before/after, and persists the observed effect (opened a screen / dialog appeared / list scrolled / no visible change) under the current app+activity. Destructive and financial controls (delete, pay, logout, uninstall, password fields) are refused and recorded as refused, never pressed. Results appear as `learned_effect` on later ui_describe calls, so the agent stops guessing. budget = how many controls to probe this call (1-5)."""
+    def learn(budget: int = 2, settle_ms: int = 250, allow_restore: bool = True,
+              allow_soft_deny: bool = False, allow_nav: bool = False) -> dict[str, Any]:
+        """Teach the agent what an app's unnamed controls DO, by probing and remembering. Many apps expose no label for their buttons (measured: 56.7% of tappable controls carry no text/description/id, and some apps report no clickable flag at all), so the only honest way to learn them is to act and observe. This taps one unknown control at a time (skipping already-learned controls on this package+activity), diffs the screen before/after, and persists the observed effect under the current app+activity. Destructive and financial controls (delete, pay, logout, uninstall, password fields) are refused and recorded as refused, never pressed. Results appear as `learned_effect` on later ui_describe calls. budget = how many controls to probe this call (1-5)."""
         if not 1 <= budget <= 5:
             raise ValueError("budget must be between 1 and 5")
         if not 0 <= settle_ms <= 5000:
             raise ValueError("settle_ms must be between 0 and 5000")
-        return controller.learn(budget=budget, settle_ms=settle_ms, allow_restore=allow_restore)
+        return controller.learn(budget=budget, settle_ms=settle_ms, allow_restore=allow_restore,
+                                allow_soft_deny=allow_soft_deny, allow_nav=allow_nav)
 
     @tool
     def ui_describe(max_controls: int = 40, role: Optional[str] = None, region: Optional[str] = None,

@@ -61,12 +61,13 @@ logger = logging.getLogger("android_root_mcp")
 mcp = FastMCP(
     "android-root-mcp",
     instructions=(
-        "Android Root MCP v2：语义交互、可保存条件工作流、单次 ADB 批处理、Root 数据/系统管理、后台任务与 WebView DOM。\n"
+        "Android Root MCP v2.2：OS 语义感知、单往返交互+差异、安全试探学习、可保存条件工作流、单次 ADB 批处理、Root 数据/系统管理、LSPosed/逆向联调与 WebView DOM。\n"
         "核心铁律：\n"
-        "1. 严禁像传统人机一样『走一步截一张图算像素坐标』！优先调用 `get_ui_tree`（实际耗时依设备而定）获取屏幕控件列表、snapshot_id 与 `#index` 编号。\n"
-        "2. 连续操作（如：打开应用 -> 点击搜索框 -> 输入中文 -> 按回车）优先调用 `run_workflow` 或兼容的 `batch_ui_actions` 一次性批量完成，用条件等待替代固定 sleep。\n"
-        "3. `tap_element`、`input_text`、`swipe_screen` 执行后默认自动返回最新 `post_ui` 控件树，无需在操作后重复调用 `get_ui_tree`。\n"
-        "4. 在进行 Android 逆向或 LSPosed 钩子开发时，优先使用 `inspect_view_hierarchy` 获取真实自定义 View 类名、GONE/INVISIBLE 状态与 `0x7f...` 16进制资源锚点。"
+        "1. 严禁『走一步截一张图猜像素坐标』！优先调用 `ui_describe`（按系统语义返回 role/label/actions/semantic_key/region）或 `get_ui_tree` / `ui_snapshot` 理解屏幕。\n"
+        "2. 单步交互优先用 `act`（一次往返同时执行操作并返回实际界面变化 `effect` 与新 `snapshot_id`）；可预判的连续多步优先用 `run_workflow` 或 `batch_ui_actions` 一次性批量完成，用条件等待替代固定 sleep。\n"
+        "3. `tap_element`、`input_text`、`swipe_screen`、`press_key` 默认 `return_ui_after=False` 以省上下文与耗时；需要观察变化请用 `act(observe=True)` 或 `ui_snapshot(since_snapshot_id=...)` 增量差异。\n"
+        "4. 若屏幕存在大量系统未命名的图标/自绘行，调用 `learn` 安全试探并持久化效果（自动拒绝删除/支付/注销/密码类目标）。\n"
+        "5. 进行 Android 逆向或 LSPosed/KernelSU 调试时，优先使用 `inspect_lsposed`（含模块启用状态与作用域）、`read_logcat_smart`、`deploy_and_verify_apk`、`inspect_app_data`、`shared_preferences`、`sqlite_database`、`app_action(action='info')` 与 `device_doctor(start_native_input=True)`。"
     ),
 )
 
@@ -295,7 +296,8 @@ def input_text(
 ) -> str:
     """
     极速中文/Unicode 文本输入工具。
-    可一步完成『聚焦输入框 -> 清空旧内容 -> 注入中文字符串 -> 按回车提交 -> 返回新界面 UI 树』，并自动保护系统原输入法不被篡改。
+    可一步完成『聚焦输入框 -> 清空旧内容 -> 注入中文字符串 -> 按回车提交』，并自动保护系统原输入法不被篡改。
+    默认不重抓全树（return_ui_after=False），需要确认结果请用 `ui_snapshot(since_snapshot_id=...)` 或改用 `act(action='set_text', ...)`。
     """
     return _json_text(
         controller.input_text_fast(
@@ -319,8 +321,10 @@ def swipe_screen(
     scale: Annotated[float, Field(description="滑动幅度比例 (0.2 ~ 0.9)，默认 0.6")] = 0.6,
     scroll_to_text: Annotated[
         Optional[str],
-        Field(description="可选：自动连续滚动屏幕直到出现包含该文本的元素为止！"),
+        Field(description="可选：自动连续滚动屏幕直到出现包含该关键词（匹配 text / content-desc / hint / label）的元素为止！"),
     ] = None,
+    max_scrolls: Annotated[int, Field(description="使用 scroll_to_text 时的最大滚动次数（0~100），默认 5")] = 5,
+    tap_when_found: Annotated[bool, Field(description="使用 scroll_to_text 找到目标后是否立即点击它，默认 False")] = False,
     x1: Annotated[Optional[int], Field(description="自定义起点 X")] = None,
     y1: Annotated[Optional[int], Field(description="自定义起点 Y")] = None,
     x2: Annotated[Optional[int], Field(description="自定义终点 X")] = None,
@@ -330,7 +334,7 @@ def swipe_screen(
 ) -> str:
     """
     智能滑动与滚动查找工具。
-    支持四向滑动、自定义坐标拖拽，或设置 `scroll_to_text="目标文字"` 让工具自动滚屏寻找目标！
+    支持四向滑动、自定义坐标拖拽，或设置 `scroll_to_text="目标文字"`（可选 `tap_when_found=True`）自动滚屏寻找并点击目标！
     """
     return _json_text(
         controller.swipe_screen(
@@ -342,7 +346,9 @@ def swipe_screen(
             y2=y2,
             duration_ms=duration_ms,
             scroll_to_text=scroll_to_text,
+            max_scrolls=max_scrolls,
             return_ui_after=return_ui_after,
+            tap_when_found=tap_when_found,
         )
     )
 
@@ -356,7 +362,7 @@ def press_key(
     wait_after_ms: Annotated[int, Field(description="按键后等待毫秒数，默认 0")] = 0,
     return_ui_after: Annotated[bool, Field(description="按键后是否附带完整 UI 树。默认 False——按返回键后通常只需知道动作已送达，需要时再 ui_snapshot")] = False,
 ) -> str:
-    """发送系统物理/虚拟按键（返回、主页、多任务、回车、电源唤醒等），并自动返回最新界面结构。"""
+    """发送系统物理/虚拟按键（返回、主页、多任务、回车、电源唤醒等）；默认不重抓整棵 UI 树，需观察变化请传 return_ui_after=True 或用 act(action='key')。"""
     if not 0 <= wait_after_ms <= 60000:
         raise ValueError("wait_after_ms must be in 0..60000")
     result = controller.press("APP_SWITCH" if key.upper() == "RECENTS" else key)
@@ -549,13 +555,23 @@ def query_system_provider(
     if source == "custom_uri":
         return _json_text(controller.provider(uri=value_or_uri))
     if source in ("clipboard_get", "clipboard_set"):
-        device = controller.u2
-        if device is None:
-            return _json_text({"success": False, "error": "Clipboard requires uiautomator2"})
-        if source == "clipboard_set":
-            device.clipboard = value_or_uri
-            return _json_text({"success": True, "characters": len(value_or_uri)})
-        return _json_text({"success": True, "clipboard": device.clipboard})
+        last_err = ""
+        for attempt in range(2):
+            device = controller.u2
+            if device is None:
+                if attempt == 0:
+                    controller.reset_u2()
+                    continue
+                return _json_text({"success": False, "error": last_err or "Clipboard requires uiautomator2"})
+            try:
+                if source == "clipboard_set":
+                    device.clipboard = value_or_uri
+                    return _json_text({"success": True, "characters": len(value_or_uri)})
+                return _json_text({"success": True, "clipboard": device.clipboard})
+            except Exception as exc:
+                last_err = f"Clipboard operation failed: {exc}"
+                controller.reset_u2()
+        return _json_text({"success": False, "error": last_err or "Clipboard operation failed"})
     raise ValueError("unknown provider source")
 
 
@@ -591,20 +607,22 @@ def read_logcat_smart(
 
 @locked_tool
 def inspect_lsposed(
-    keyword: Annotated[str, Field(description="可选：过滤 LSPosed 日志中的关键词（如模块名、宿主包名、Hook 标记）")] = "",
+    keyword: Annotated[str, Field(description="可选：过滤 LSPosed 日志与模块/作用域列表中的关键词（如模块名、宿主包名、Hook 标记）")] = "",
     lines: Annotated[int, Field(description="返回最新日志行数，默认 100")] = 100,
     include_verbose: Annotated[bool, Field(description="是否读取 LSPosed 框架底层 verbose 日志，默认 False 读模块日志")] = False,
+    include_modules: Annotated[bool, Field(description="是否只读解析 `/data/adb/lspd/config/modules_config.db` 返回已安装 Xposed 模块启用状态与作用域，默认 True")] = True,
 ) -> str:
     """
     【LSPosed / Xposed / KernelSU 专属调试工具】
-    直接通过 Root 读取 `/data/adb/lspd/log/modules_*.log` 最新模块日志与已安装的 KernelSU/Zygisk 模块列表，
-    快速验证 Hook 是否生效、是否有 StackOverflowError / ClassNotFoundException 等异常！
+    直接通过 Root 读取 `/data/adb/lspd/log/modules_*.log` 最新模块日志、LSPosed 模块启用状态与作用域 (`modules_config.db`)
+    以及已安装的 KernelSU/Zygisk 模块列表，快速排查模块未勾选作用域、Hook 未注入或异常堆栈！
     """
     return _json_text(
         controller.inspect_lsposed_and_ksu(
             keyword=keyword,
             lines=lines,
             include_verbose=include_verbose,
+            include_modules=include_modules,
         )
     )
 

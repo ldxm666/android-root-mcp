@@ -296,15 +296,21 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
         self._u2_retry_at = 0
 
     def foreground(self):
-        r = self.shell_result("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", timeout=5, max_bytes=16384)
-        found = re.search(r"\bu\d+\s+([\w.]+)/([\w.$]+)", r.text)
-        if not found:
-            r = self.shell_result("dumpsys window windows | grep mCurrentFocus", timeout=5, max_bytes=16384)
-            found = re.search(r"\bu\d+\s+([\w.]+)/([\w.$]+)", r.text)
-        if not found:
-            raise DeviceError("Cannot determine foreground activity", result=r.as_dict())
-        pkg, activity = found.groups()
-        return {"package": pkg, "activity": pkg + activity if activity.startswith(".") else activity}
+        pattern = r"\bu\d+\s+([\w.-]+)/([\w.$-]+)"
+        probes = (
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity'",
+            "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'",
+            "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+        )
+        last = None
+        for cmd in probes:
+            r = self.shell_result(cmd, timeout=5, max_bytes=16384)
+            last = r
+            found = re.search(pattern, r.text)
+            if found:
+                pkg, activity = found.groups()
+                return {"package": pkg, "activity": pkg + activity if activity.startswith(".") else activity}
+        raise DeviceError("Cannot determine foreground activity", result=last.as_dict() if last else {})
 
     def shell_batch(self, commands, root=False, stop_on_error=True, timeout=30, max_output_bytes=1_048_576):
         if not 1 <= len(commands) <= 200:
@@ -334,16 +340,31 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
                 "elapsed_ms": r.elapsed_ms, "stderr": r.stderr.decode("utf-8", "replace"),
                 **({"error": r.error} if r.error else {})}
 
-    def doctor(self, initialize_u2=False):
+    def doctor(self, initialize_u2=False, start_native_input=False, cleanup_forwards=False):
         self.ensure_device()
         commands = [
             {"command": "getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.product.cpu.abi", "label": "android"},
             {"command": "id", "label": "adb_identity"},
             {"command": "for c in timeout tar base64 setsid screenrecord perfetto sqlite3 restorecon; do if p=$(command -v \"$c\"); then printf '%s=%s\\n' \"$c\" \"$p\"; else printf '%s=unavailable\\n' \"$c\"; fi; done", "label": "binaries"},
+            {"command": "wm size", "label": "screen"},
         ]
         basic = self.shell_batch(commands, stop_on_error=False)
         root = self.shell_result("id", root=True, timeout=8).as_dict()
         root["uid_zero"] = bool(re.search(r"\buid=0\b", root["stdout"]))
+        re_env = {}
+        if root["uid_zero"]:
+            probe = self.shell_result(
+                'printf "lsposed=%s\\n" "$( [ -d /data/adb/lspd ] && echo yes || echo no )"; '
+                'printf "ksu=%s\\n" "$(/data/adb/ksud --version 2>/dev/null || echo unavailable)"; '
+                'printf "frida_bin=%s\\n" "$(ls /data/local/tmp/frida* 2>/dev/null | head -n 1)"; '
+                'printf "frida_pid=%s\\n" "$(pidof frida-server 2>/dev/null || true)"',
+                root=True, timeout=6,
+            )
+            if probe.success:
+                for line in probe.text.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        re_env[k.strip()] = v.strip()
         versions = {}
         for pkg in ("mcp", "uiautomator2", "Pillow", "pydantic", "websocket-client"):
             try:
@@ -355,9 +376,26 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
             u2_ready = self.u2 is not None
         else:
             u2_ready = self._u2_device is not None
+        native_info = {"enabled": False, "connected": False}
+        native = self.native_input()
+        if native is not None:
+            cleaned = native.cleanup_stale_forwards() if cleanup_forwards else 0
+            started = native.start_daemon(auto_deploy=True) if start_native_input else False
+            health = native.health()
+            stale = native.stale_forwards()
+            native_info = {
+                "enabled": True,
+                "connected": bool(health.get("connected")),
+                "health": health,
+                "started": started,
+                "cleaned_forwards": cleaned,
+                "stale_forwards": len(stale),
+            }
         return {"success": basic["success"], "serial": self.serial, "adb_path": self.adb_bin,
                 "adb_version": self.adb_result(["version"], host=True).text, "probes": basic["results"],
-                "root": root, "packages": versions, "u2_connected": u2_ready, "u2_error": self._u2_error,
+                "root": root, "reverse_env": re_env, "packages": versions,
+                "u2_connected": u2_ready, "u2_error": self._u2_error,
+                "native_input": native_info,
                 "device_timeout_supported": self._device_timeout_available,
                 "notes": ["Root does not bypass TEE/StrongBox, encrypted locked-user storage, DRM, or every ROM/SELinux restriction.",
                           "UI hierarchy does not expose arbitrary Canvas/game pixels. Use WebView DOM or screenshots when needed."]}
@@ -397,20 +435,38 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
             package_name(package)
         if clear_first:
             return {**self.shell_result("logcat -c").as_dict(), "action": "cleared_logcat"}
-        args = ["logcat", "-d", "-v", "threadtime", "-t", str(min(lines*5, 50000))]
-        if crash_only:
-            args += ["-b", "crash"]
+        # -t (count) and -T (timestamp) are mutually exclusive in Android logcat.
+        args = ["logcat", "-d", "-v", "threadtime"]
         if since:
             args += ["-T", since]
+        else:
+            args += ["-t", str(min(lines * 5, 50000))]
+        if crash_only:
+            args += ["-b", "crash"]
         if tag:
             args += ["-s", f"{tag}:{level}"]
         else:
             args += [f"*:{level}"]
-        r = self.shell_result(" ".join(shlex.quote(x) for x in args), timeout=15, max_bytes=2*1024*1024)
+        cmd = " ".join(shlex.quote(x) for x in args)
+        r = self.shell_result(cmd, timeout=15, max_bytes=2 * 1024 * 1024)
+        if not r.success:
+            r = self.shell_result(cmd, root=True, timeout=15, max_bytes=2 * 1024 * 1024)
         pids = set()
         if package and not crash_only:
+            # Resolve both the main process and subprocesses (e.g. pkg:remote, pkg:webview).
             p = self.shell_result("pidof " + shlex.quote(package), timeout=5)
             pids = {s for s in p.text.split() if s.isdigit()}
+            ps = self.shell_result("ps -A -o PID,NAME 2>/dev/null || ps -ef 2>/dev/null", timeout=5, max_bytes=262144)
+            if ps.success:
+                prefix = package + ":"
+                for row in ps.text.splitlines():
+                    parts = row.split()
+                    if len(parts) >= 2:
+                        name = parts[-1]
+                        if name == package or name.startswith(prefix):
+                            pid_tok = parts[0] if parts[0].isdigit() else (parts[1] if len(parts) > 1 and parts[1].isdigit() else "")
+                            if pid_tok:
+                                pids.add(pid_tok)
         selected = []
         for line in r.text.splitlines():
             if line.startswith("--------- beginning of"):
@@ -427,11 +483,58 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
         return {**metadata, "logs": "\n".join(selected[-lines:]), "matched_lines": min(len(selected), lines),
                 "package": package, "resolved_pids": sorted(pids), "buffer": "crash" if crash_only else "default"}
 
-    def inspect_lsposed_and_ksu(self, keyword="", lines=120, include_verbose=False):
+    def _read_lsposed_modules(self, keyword=""):
+        """Best-effort read-only inspection of LSPosed modules & scopes from modules_config.db."""
+        db_path = "/data/adb/lspd/config/modules_config.db"
+        exists = self.shell_result(f"test -f {shlex.quote(db_path)}", root=True, timeout=5)
+        if not exists.success:
+            return []
+        try:
+            mods_res = self.sqlite(
+                db_path,
+                "SELECT m.module_pkg_name, COALESCE(ms.enabled, 0), COALESCE(m.apk_path, '') "
+                "FROM modules m LEFT JOIN modules_state ms "
+                "ON m.module_pkg_name = ms.module_pkg_name AND ms.user_id = 0 "
+                "ORDER BY m.module_pkg_name",
+                max_rows=500,
+            )
+            scope_res = self.sqlite(
+                db_path,
+                "SELECT module_pkg_name, app_pkg_name, user_id FROM scope ORDER BY module_pkg_name, app_pkg_name",
+                max_rows=2000,
+            )
+        except Exception:
+            return []
+        if not mods_res.get("success"):
+            return []
+        scopes: dict[str, list[str]] = {}
+        for row in (scope_res.get("rows") or []):
+            if len(row) >= 2:
+                mod, app = str(row[0]), str(row[1])
+                uid = row[2] if len(row) >= 3 else 0
+                scopes.setdefault(mod, []).append(app if uid == 0 else f"{app}@u{uid}")
+        kw = keyword.casefold()
+        result = []
+        for row in (mods_res.get("rows") or []):
+            if len(row) < 3:
+                continue
+            pkg, enabled, apk = str(row[0]), bool(row[1]), str(row[2])
+            mod_scopes = scopes.get(pkg, [])
+            if kw and kw not in pkg.casefold() and not any(kw in s.casefold() for s in mod_scopes):
+                continue
+            result.append({
+                "package": pkg,
+                "enabled": enabled,
+                "scope": mod_scopes,
+                "apk_path": apk,
+            })
+        return result
+
+    def inspect_lsposed_and_ksu(self, keyword="", lines=120, include_verbose=False, include_modules=True):
         if not 1 <= lines <= 10000:
             raise ValueError("lines must be 1..10000")
         pattern = "verbose_*.log" if include_verbose else "modules_*.log"
-        cmd = (f"LATEST=$(ls -1t /data/adb/lspd/log/{pattern} 2>/dev/null | head -n 1); "
+        cmd = (f"LATEST=$(ls -1t /data/adb/lspd/log/{pattern} /data/adb/lspd/log.old/{pattern} 2>/dev/null | head -n 1); "
                "printf 'LOG_FILE=%s\\n' \"$LATEST\"; "
                f"if [ -n \"$LATEST\" ]; then tail -n {min(lines*4, 20000)} \"$LATEST\"; fi")
         r = self.shell_result(cmd, root=True, max_bytes=2*1024*1024)
@@ -443,9 +546,14 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
             '[ -d "$d" ] || continue; echo "=== $d ==="; '
             'if [ -f "$d/disable" ]; then echo DISABLED=true; fi; '
             'cat "$d/module.prop" 2>/dev/null || true; done; fi', root=True, max_bytes=131072)
-        return {"success": r.success and modules.success, "lspd_available": bool(path), "lspd_log_file": path,
-                "lspd_logs": "\n".join(logs), "matched_lines": len(logs), "installed_root_modules": modules.text,
-                "truncated": r.truncated or modules.truncated}
+        lsposed_modules = self._read_lsposed_modules(keyword=keyword) if include_modules else []
+        out = {"success": r.success and modules.success, "lspd_available": bool(path or lsposed_modules),
+               "lspd_log_file": path, "lspd_logs": "\n".join(logs), "matched_lines": len(logs),
+               "installed_root_modules": modules.text, "truncated": r.truncated or modules.truncated}
+        if include_modules:
+            out["lsposed_modules"] = lsposed_modules
+            out["lsposed_module_count"] = len(lsposed_modules)
+        return out
 
     def deploy_and_verify_apk(self, apk_path, target_package, launch_activity="", wait_seconds=3.5, log_keyword=""):
         from .automation import compact_ui
@@ -494,18 +602,41 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
 
     def get_device_status(self):
         self.ensure_device()
-        info = self.u2.info if self.u2 is not None else {}
+        info = {}
+        d = self.u2
+        if d is not None:
+            try:
+                info = d.info or {}
+                w, h = info.get("displayWidth"), info.get("displayHeight")
+                if w and h:
+                    self._screen_size = (int(w), int(h))
+                    self._screen_size_known = True
+            except Exception as exc:
+                self._u2_error = str(exc)
+                self.reset_u2()
+                info = {}
         fields = self.shell_batch([
             {"command": "getprop ro.product.model", "label": "model"},
             {"command": "getprop ro.build.version.release", "label": "android"},
             {"command": "getprop ro.build.version.sdk", "label": "sdk"},
             {"command": "wm size", "label": "screen"},
-        ])
+        ], stop_on_error=False)
+        parsed = {r["label"]: r["output"].strip() for r in fields["results"]}
+        if not info and parsed.get("screen"):
+            m = re.findall(r"(\d+)x(\d+)", parsed["screen"])
+            if m:
+                self._screen_size = tuple(map(int, m[-1]))
         root = self.shell_result("id", root=True, timeout=8)
-        current = self.foreground()
+        try:
+            current = self.foreground()
+        except Exception:
+            current = {}
+        native = self.native_input()
+        native_connected = bool(native is not None and native._sock is not None and not native._dead)
         return {"success": fields["success"], "serial": self.serial, "adb_path": self.adb_bin,
-                "u2_connected": bool(info), "screen_on": info.get("screenOn"),
+                "u2_connected": bool(info), "native_input_connected": native_connected,
+                "screen_on": info.get("screenOn"),
                 "display_size": list(self._screen_size), "current_package": current.get("package"),
                 "current_activity": current.get("activity"), "root_available": root.success and "uid=0(" in root.text,
                 "root_identity": root.text, "root_error": root.error or root.stderr.decode("utf-8", "replace"),
-                **{r["label"]: r["output"].strip() for r in fields["results"]}}
+                **parsed}

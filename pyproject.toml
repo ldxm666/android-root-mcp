@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "android-root-mcp"
-version = "2.1.0"
+version = "2.2.0"
 description = "Root Android MCP with semantic automation, validated workflows, batch shell, data management, jobs and WebView DOM"
 readme = "README.md"
 requires-python = ">=3.10"

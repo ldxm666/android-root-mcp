@@ -132,8 +132,60 @@ class DeviceOpsMixin:
         if action == "restart":
             self.require_shell(f"am force-stop --user {user_id} {q}", root=True)
             return self.launch_app(package, activity, user_id=user_id)
+        if action == "info":
+            self.invalidate_ui()
+            batch = self.shell_batch([
+                {"label": "package", "command": f"dumpsys package {q}"},
+                {"label": "paths", "command": f"pm path --user {user_id} {q}"},
+                {"label": "pids", "command": f"pidof {q} || true"},
+            ], root=True, stop_on_error=False, timeout=30, max_output_bytes=512 * 1024)
+            by_label = {item["label"]: item["output"] for item in batch.get("results", [])}
+            raw_pkg = by_label.get("package", "")
+            apk_paths = [
+                line.split(":", 1)[1].strip()
+                for line in by_label.get("paths", "").splitlines()
+                if line.startswith("package:")
+            ]
+            pids = [int(p) for p in by_label.get("pids", "").split() if p.isdigit()]
+            m_ver = re.search(r"\bversionName=([^\s]+)", raw_pkg)
+            m_vc = re.search(r"\bversionCode=(\d+)", raw_pkg)
+            m_min = re.search(r"\bminSdk=(\d+)", raw_pkg)
+            m_tgt = re.search(r"\btargetSdk=(\d+)", raw_pkg)
+            m_uid = re.search(r"\b(?:userId|appId)=(\d+)", raw_pkg)
+            m_first = re.search(r"\bfirstInstallTime=([^\r\n]+)", raw_pkg)
+            m_upd = re.search(r"\blastUpdateTime=([^\r\n]+)", raw_pkg)
+            m_flags = re.search(r"\bpkgFlags=\[\s*([^\]]*)\]", raw_pkg)
+            flags_list = m_flags.group(1).split() if m_flags else []
+            activities = sorted(set(re.findall(
+                r"\b" + re.escape(package) + r"/([\w.$]+)", raw_pkg
+            )))[:40]
+            installed = bool(apk_paths or m_ver or m_vc or m_uid)
+            summary = {
+                "installed": installed,
+                "version_name": m_ver.group(1) if m_ver else "",
+                "version_code": int(m_vc.group(1)) if m_vc else None,
+                "uid": int(m_uid.group(1)) if m_uid else None,
+                "pids": pids,
+                "running": bool(pids),
+                "apk_paths": apk_paths,
+                "min_sdk": int(m_min.group(1)) if m_min else None,
+                "target_sdk": int(m_tgt.group(1)) if m_tgt else None,
+                "debuggable": "DEBUGGABLE" in flags_list,
+                "system_app": "SYSTEM" in flags_list,
+                "first_install_time": m_first.group(1).strip() if m_first else "",
+                "last_update_time": m_upd.group(1).strip() if m_upd else "",
+                "components": activities,
+            }
+            return {
+                "success": batch["success"] and installed,
+                "package": package,
+                "action": "info",
+                "summary": summary,
+                "stdout": raw_pkg[:16384],
+                "stdout_truncated": len(raw_pkg) > 16384,
+            }
         commands = {
-            "info": f"dumpsys package {q}", "paths": f"pm path --user {user_id} {q}",
+            "paths": f"pm path --user {user_id} {q}",
             "stop": f"am force-stop --user {user_id} {q}",
             "clear": f"pm clear --user {user_id} {q}",
             "enable": f"pm enable --user {user_id} {q}",
@@ -303,6 +355,8 @@ class DeviceOpsMixin:
                 raise ValueError("unknown device control action")
             cmd = commands[action]
         self.invalidate_ui()
+        if action in ("rotation", "screen_size", "density"):
+            self._screen_size_known = False
         return {**self.shell_result(cmd, root=root).as_dict(), "action": action,
                 **({"note": "dismiss-keyguard cannot bypass PIN/password/biometric authentication"} if action == "dismiss_keyguard" else {})}
 
@@ -412,23 +466,44 @@ class DeviceOpsMixin:
     def gesture(self, action, points=None, selector=None, percent=50, duration=0.5):
         if not 0.05 <= duration <= 10 or not 1 <= percent <= 100:
             raise ValueError("invalid gesture duration/percent")
-        d = self.u2
-        if d is None:
-            return {"success": False, "error": "Multi-point/pinch gestures require uiautomator2"}
         if action == "path":
             if not points or not 2 <= len(points) <= 100 or any(len(p) != 2 or min(p) < 0 for p in points):
                 raise ValueError("path needs 2..100 nonnegative [x,y] points")
-            d.swipe_points(points, duration=duration)
+            native = self.native_input() if hasattr(self, "native_input") else None
+            if native is not None and native.available():
+                try:
+                    native.gesture([(int(p[0]), int(p[1])) for p in points], int(duration * 1000))
+                    self.invalidate_ui()
+                    return {"success": True, "action": action, "route": "devnode"}
+                except Exception:
+                    pass
+            d = self.u2
+            if d is None:
+                return {"success": False, "error": "Multi-point gestures require native input daemon or uiautomator2"}
+            try:
+                d.swipe_points(points, duration=duration)
+            except Exception as exc:
+                self.reset_u2()
+                return {"success": False, "error": f"Gesture path failed: {exc}"}
         elif action in ("pinch_in", "pinch_out"):
+            d = self.u2
+            if d is None:
+                return {"success": False, "error": "Pinch gestures require uiautomator2"}
             if selector is None:
                 raise ValueError("pinch requires selector")
             node = self.resolve_selector(selector)
             # Bounds selector is supported by uiautomator2's XPath engine. Pinch
             # uses a UiObject selected by the element's resource/class identity.
-            target = d(resourceId=node["resource_id"], className=node["full_class"]) if node["resource_id"] else d(className=node["full_class"])
-            if target.count != 1:
-                raise ValueError("pinch target must have a unique resource-id/class")
-            getattr(target, action)(percent=percent, steps=max(2, int(duration*100)))
+            try:
+                target = d(resourceId=node["resource_id"], className=node["full_class"]) if node["resource_id"] else d(className=node["full_class"])
+                if target.count != 1:
+                    raise ValueError("pinch target must have a unique resource-id/class")
+                getattr(target, action)(percent=percent, steps=max(2, int(duration*100)))
+            except ValueError:
+                raise
+            except Exception as exc:
+                self.reset_u2()
+                return {"success": False, "error": f"Pinch gesture failed: {exc}"}
         else:
             raise ValueError("action must be path/pinch_in/pinch_out")
         self.invalidate_ui()

@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.2.0 — 2026-12-04
+
+面向真机高稳定性、v2 语义闭环与 Android 逆向 / LSPosed 调试的全面加固版（工具数保持 57 个，零额外上下文膨胀）。
+
+- **Native Input 守护进程加固 (`src/native_input.py`)**：
+  - 修复 `_open()` / `_call()` 在守护进程未启动或返回 EOF 时抛出未捕获 `NativeInputError` 的崩溃。
+  - 修复每次重连泄漏 `adb forward tcp:* -> tcp:47810` 端口转发的问题，`close()` 与失败路径自动回收转发，新增 `stale_forwards()` / `cleanup_stale_forwards()`。
+  - `start_daemon(auto_deploy=True)` 支持自动从仓库内置 `native/pfdaemon/pfdaemon.jar` 推送部署并 root 拉起，支持 `ANDROID_MCP_NATIVE_AUTOSTART=1` 开关。
+  - `perform_gesture(action='path')` 优先走 `native_input.gesture()`（免 u2 也可原生执行多点路径）。
+- **UIAutomator2 容错与感知加固 (`src/automation.py`, `src/advanced_controller.py`, `src/server.py`, `src/device_ops.py`)**：
+  - `_click_coordinates`、`input_text_fast`、`get_device_status`、`query_system_provider`（剪贴板）、`gesture` 全部加上 u2 断连自愈（`reset_u2()` + ADB 降级），不再因 ATX/u2 崩溃导致工具直接失败。
+  - 修复 `input_text_fast` 误恢复 `FastInputIME` 的问题，并在需要 Unicode 输入时跳过 15s 退避立即尝试一次重连。
+  - 新增 `sanitize_ui_xml()` 清理中文应用常见的非法 XML 控制字符与孤立代理项，消除 `UI_PARSE_ERROR`；ADB `uiautomator dump` 降级新增 `--compressed + root` 二次重试，且不再因 `foreground()` 失败丢弃已抓到的 UI 树。
+  - `foreground()` 增强适配 Android 12–16 (`dumpsys window displays`) 与含连字符包名；`device_control(rotation/screen_size)` 与 `<hierarchy rotation>` 变化自动同步横竖屏尺寸缓存。
+- **修复 v2 旗舰工具与宏缺陷 (`src/automation.py`, `src/extended_tools.py`, `src/models.py`, `src/server.py`)**：
+  - 修复 `act(action='scroll')` 无选择器时被参数校验错误拦截的 Bug，并支持按 `selector` 在指定滚动容器内滑动。
+  - 修复 `act(action='set_text'/'append_text'/'clear', x=..., y=...)` 忽略坐标未先点击聚焦且 `clear` 未清空 `value` 的 Bug，新增 `press_enter` 与 `settle_ms` 参数。
+  - 修复 `learn()` 调用 `choose_probe_target()` 漏传 `(package, activity, screen_size)` 导致无法跳过已学习控件的 Bug；合并完整语义字段参与安全过滤与记忆匹配，并在 `dialog_appeared` 时同样支持自动 `BACK` 恢复。
+  - `swipe_screen(scroll_to_text=...)` 扩展匹配 `text`/`content-desc`/`hint`/`label`，暴露 `max_scrolls` 与 `tap_when_found` 一键滚屏找到并点击；修复 `WorkflowStep` / `batch_ui_actions` 缺失 `scroll_to_text` 字段导致校验拒绝的 Bug。
+  - 重写 `server.py` 过时的 `instructions` 与工具描述，消除与 `return_ui_after=False` 默认值及 HyperOS 行为的冲突。
+- **Android 逆向 / LSPosed / 数据工具增强 (`src/advanced_controller.py`, `src/data_ops.py`, `src/device_ops.py`)**：
+  - `inspect_lsposed` 新增只读解析 `/data/adb/lspd/config/modules_config.db`（WAL 安全拷贝），直接返回所有 Xposed 模块启用状态与作用域，并支持回退读取 `log.old/`。
+  - `read_logcat_smart` 修复 `-t` 与 `-T` 参数互斥冲突，并支持匹配主进程与 `:remote`/`:webview` 等多进程 PID，非 root 失败自动切 root 重试。
+  - `inspect_app_data(mode='read_prefs')` 修复 `target_file=""` 时未真正读取全部 XML 的 Bug，自动枚举读取 CE + DE 双存储并支持 DE 降级。
+  - `app_action(action='info')` 新增结构化 `summary`（版本号、UID、运行 PID、APK 路径、SDK、debuggable、组件列表）并限制原始输出长度防止撑爆上下文。
+  - `device_doctor` 新增 `start_native_input` 与 `cleanup_forwards` 选项，并探测 LSPosed / KernelSU / Frida / Native Input 状态。
+
 ## 2.1.0 — 2026-11-05
 
 工具总数 53 → 57。本版把「操作手机」从截图猜位置改成读系统数据加动手学习。

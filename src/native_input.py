@@ -22,10 +22,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 _DEFAULT_DEVICE_PORT = 47810
@@ -74,35 +77,99 @@ class NativeInput:
         except ValueError:
             return None
 
+    def _remove_forward(self, host_port: Optional[int]) -> None:
+        if host_port is None:
+            return
+        self._adb(["forward", "--remove", f"tcp:{host_port}"], timeout=3.0)
+
+    def stale_forwards(self) -> list[str]:
+        """List host endpoints currently forwarded to this daemon's device port."""
+        code, out = self._adb(["forward", "--list"], timeout=4.0)
+        if code != 0 or not out:
+            return []
+        target = f"tcp:{self.device_port}"
+        active = f"tcp:{self._host_port}" if (self._host_port is not None and not self._dead) else None
+        found: list[str] = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, local, remote = parts[0], parts[1], parts[2]
+            if self.serial and dev != self.serial:
+                continue
+            if remote == target and local != active:
+                found.append(local)
+        return found
+
+    def cleanup_stale_forwards(self) -> int:
+        """Remove stale ADB forwards pointing to this daemon's device port."""
+        removed = 0
+        for local in self.stale_forwards():
+            code, _ = self._adb(["forward", "--remove", local], timeout=3.0)
+            if code == 0:
+                removed += 1
+        return removed
+
+    @staticmethod
+    def _bundled_jar_path() -> Optional[Path]:
+        candidate = Path(__file__).resolve().parent.parent / "native" / "pfdaemon" / "pfdaemon.jar"
+        return candidate if candidate.is_file() else None
+
     def _open(self) -> bool:
+        # Always tear down any prior socket/forward before allocating a new one.
+        self.close()
         port = self._forward()
         if port is None:
             return False
+        self._host_port = port
         try:
             sock = socket.create_connection(("127.0.0.1", port), timeout=self.connect_timeout)
         except OSError:
+            self.close()
             return False
         sock.settimeout(self.connect_timeout)
-        self._sock, self._host_port = sock, port
-        reply = self._call("ping", timeout=self.connect_timeout)
+        self._sock = sock
+        try:
+            reply = self._call("ping", timeout=self.connect_timeout)
+        except NativeInputError:
+            self.close()
+            return False
         if not reply.get("ok"):
             self.close()
             return False
         self._dead = False
         return True
 
-    def start_daemon(self, jar_glob: str = "pfdaemon*.jar") -> bool:
-        """Best-effort start. Returns True only if a subsequent ping answers."""
-        code, out = self._adb(["shell", "su", "-c",
-                               f"ls {_START_DIR}/{jar_glob} 2>/dev/null | head -1"])
+    def start_daemon(self, jar_glob: str = "pfdaemon*.jar", auto_deploy: bool = True) -> bool:
+        """Best-effort deploy & start. Returns True only if a subsequent ping answers."""
+        if self._sock is not None and not self._dead:
+            try:
+                if self._call("ping", timeout=self.connect_timeout).get("ok"):
+                    return True
+            except NativeInputError:
+                self.close()
+        self.cleanup_stale_forwards()
+        code, out = self._adb([
+            "shell",
+            "su -c " + shlex.quote(f"ls {_START_DIR}/{jar_glob} 2>/dev/null | head -1"),
+        ])
         jar = out.strip()
-        if code != 0 or not jar:
+        if (code != 0 or not jar) and auto_deploy:
+            bundled = self._bundled_jar_path()
+            if bundled is not None:
+                self._adb(["shell", "mkdir", "-p", _START_DIR], timeout=5.0)
+                dest = f"{_START_DIR}/pfdaemon.jar"
+                pcode, _ = self._adb(["push", str(bundled), dest], timeout=15.0)
+                if pcode == 0:
+                    self._adb(["shell", "chmod", "644", dest], timeout=5.0)
+                    jar = dest
+        if not jar or not re.fullmatch(r"/[A-Za-z0-9_./-]+", jar):
             return False
         launch = (
             f"cd {_START_DIR} && CLASSPATH={jar} setsid app_process /system/bin "
             f"com.pf.Daemon --port {self.device_port} >{_START_DIR}/pfdaemon.log 2>&1 </dev/null &"
         )
-        self._adb(["shell", "su", "-c", launch], timeout=10)
+        self._adb(["shell", "su -c " + shlex.quote(launch)], timeout=10)
         for _ in range(12):
             time.sleep(0.25)
             if self._open():
@@ -122,18 +189,19 @@ class NativeInput:
             while time.monotonic() < deadline:
                 chunk = sock.recv(4096)
                 if not chunk:
+                    self.close()
                     raise NativeInputError("daemon closed the connection")
                 chunks.extend(chunk)
                 if b"\n" in chunks:
                     break
         except (OSError, socket.timeout) as exc:
-            self._dead = True
+            self.close()
             raise NativeInputError(f"daemon transport failed: {exc}") from exc
         payload = bytes(chunks).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
         try:
             reply = json.loads(payload)
         except (ValueError, TypeError) as exc:
-            self._dead = True
+            self.close()
             raise NativeInputError(f"daemon sent unparseable reply: {payload[:120]!r}") from exc
         if not isinstance(reply, dict):
             raise NativeInputError("daemon reply was not an object")
@@ -151,7 +219,11 @@ class NativeInput:
         with _LOCK:
             if self._sock is not None and not self._dead:
                 return True
-            return self._open()
+            if self._open():
+                return True
+            if autostart_enabled():
+                return self.start_daemon(auto_deploy=True)
+            return False
 
     def health(self) -> dict:
         if not self.available():
@@ -193,12 +265,15 @@ class NativeInput:
 
     def close(self) -> None:
         sock, self._sock = self._sock, None
+        port, self._host_port = self._host_port, None
         self._dead = True
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
+        if port is not None:
+            self._remove_forward(port)
 
 
 def instance(adb_bin: str, serial: Optional[str]) -> NativeInput:
@@ -225,3 +300,9 @@ def enabled() -> bool:
     """Kill switch, default ON: the daemon path is opt-out, not opt-in."""
     return os.environ.get("ANDROID_MCP_NATIVE_INPUT", "1").strip().lower() not in (
         "0", "off", "false", "no")
+
+
+def autostart_enabled() -> bool:
+    """Optional auto-deploy & auto-start when daemon is absent (default OFF)."""
+    return os.environ.get("ANDROID_MCP_NATIVE_AUTOSTART", "0").strip().lower() in (
+        "1", "on", "true", "yes")

@@ -441,12 +441,54 @@ class DataMixin:
             if not target_file or "/" in target_file or target_file in (".", ".."):
                 raise ValueError("target_file must be a database filename")
             return self.sqlite(f"/data/user/0/{package}/databases/{target_file}", sql_query, package=package)
-        if mode == "read_prefs" and target_file:
-            result = self.preferences(package, target_file)
-            if pref_key:
-                result["values"] = {k: v for k, v in result["values"].items() if pref_key.casefold() in k.casefold()}
-            return result
-        if mode not in ("list", "read_prefs"):
+        if mode == "read_prefs":
+            if target_file:
+                try:
+                    result = self.preferences(package, target_file, storage="ce")
+                except Exception:
+                    result = self.preferences(package, target_file, storage="de")
+                if pref_key:
+                    result["values"] = {k: v for k, v in result["values"].items() if pref_key.casefold() in k.casefold()}
+                return result
+            # target_file omitted: enumerate & read all SharedPreferences XMLs (CE + DE).
+            list_cmd = (
+                f"for pair in ce:/data/user/0/{package}/shared_prefs de:/data/user_de/0/{package}/shared_prefs; do "
+                "st=${pair%%:*}; dir=${pair#*:}; "
+                "if [ -d \"$dir\" ]; then for f in \"$dir\"/*.xml; do "
+                "[ -f \"$f\" ] && printf '%s:%s\\n' \"$st\" \"$(basename \"$f\")\"; "
+                "done; fi; done"
+            )
+            listed = self.shell_result(list_cmd, root=True, max_bytes=65536)
+            if not listed.success:
+                return {**listed.as_dict(), "package": package}
+            files: dict[str, Any] = {}
+            errors: dict[str, str] = {}
+            for line in listed.text.splitlines():
+                if ":" not in line:
+                    continue
+                storage, fname = line.split(":", 1)
+                storage, fname = storage.strip(), fname.strip()
+                if storage not in ("ce", "de") or not fname:
+                    continue
+                label = fname if storage == "ce" else f"de:{fname}"
+                try:
+                    pref = self.preferences(package, fname, storage=storage)
+                    vals = pref.get("values") or {}
+                    if pref_key:
+                        vals = {k: v for k, v in vals.items() if pref_key.casefold() in k.casefold()}
+                        if not vals:
+                            continue
+                    files[label] = vals
+                except Exception as exc:
+                    errors[label] = str(exc)
+            return {
+                "success": True,
+                "package": package,
+                "files": files,
+                "file_count": len(files),
+                **({"errors": errors} if errors else {}),
+            }
+        if mode != "list":
             raise ValueError("mode must be list/read_prefs/sql_query")
         cmd = f"for d in /data/user/0/{package}/shared_prefs /data/user_de/0/{package}/shared_prefs /data/user/0/{package}/databases /data/user/0/{package}/files; do if [ -d \"$d\" ]; then echo \"=== $d ===\"; ls -la \"$d\"; fi; done"
         return {**self.shell_result(cmd, root=True, max_bytes=65536).as_dict(), "package": package}

@@ -1,6 +1,6 @@
 {
   "server": "android-root-mcp",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "tool_count": 57,
   "tools": [
     {
@@ -282,7 +282,7 @@
     },
     {
       "name": "input_text",
-      "description": "\n    极速中文/Unicode 文本输入工具。\n    可一步完成『聚焦输入框 -> 清空旧内容 -> 注入中文字符串 -> 按回车提交 -> 返回新界面 UI 树』，并自动保护系统原输入法不被篡改。\n    ",
+      "description": "\n    极速中文/Unicode 文本输入工具。\n    可一步完成『聚焦输入框 -> 清空旧内容 -> 注入中文字符串 -> 按回车提交』，并自动保护系统原输入法不被篡改。\n    默认不重抓全树（return_ui_after=False），需要确认结果请用 `ui_snapshot(since_snapshot_id=...)` 或改用 `act(action='set_text', ...)`。\n    ",
       "inputSchema": {
         "properties": {
           "text": {
@@ -370,7 +370,7 @@
     },
     {
       "name": "swipe_screen",
-      "description": "\n    智能滑动与滚动查找工具。\n    支持四向滑动、自定义坐标拖拽，或设置 `scroll_to_text=\"目标文字\"` 让工具自动滚屏寻找目标！\n    ",
+      "description": "\n    智能滑动与滚动查找工具。\n    支持四向滑动、自定义坐标拖拽，或设置 `scroll_to_text=\"目标文字\"`（可选 `tap_when_found=True`）自动滚屏寻找并点击目标！\n    ",
       "inputSchema": {
         "properties": {
           "direction": {
@@ -402,8 +402,20 @@
               }
             ],
             "default": null,
-            "description": "可选：自动连续滚动屏幕直到出现包含该文本的元素为止！",
+            "description": "可选：自动连续滚动屏幕直到出现包含该关键词（匹配 text / content-desc / hint / label）的元素为止！",
             "title": "Scroll To Text"
+          },
+          "max_scrolls": {
+            "default": 5,
+            "description": "使用 scroll_to_text 时的最大滚动次数（0~100），默认 5",
+            "title": "Max Scrolls",
+            "type": "integer"
+          },
+          "tap_when_found": {
+            "default": false,
+            "description": "使用 scroll_to_text 找到目标后是否立即点击它，默认 False",
+            "title": "Tap When Found",
+            "type": "boolean"
           },
           "x1": {
             "anyOf": [
@@ -489,7 +501,7 @@
     },
     {
       "name": "press_key",
-      "description": "发送系统物理/虚拟按键（返回、主页、多任务、回车、电源唤醒等），并自动返回最新界面结构。",
+      "description": "发送系统物理/虚拟按键（返回、主页、多任务、回车、电源唤醒等）；默认不重抓整棵 UI 树，需观察变化请传 return_ui_after=True 或用 act(action='key')。",
       "inputSchema": {
         "properties": {
           "key": {
@@ -885,12 +897,12 @@
     },
     {
       "name": "inspect_lsposed",
-      "description": "\n    【LSPosed / Xposed / KernelSU 专属调试工具】\n    直接通过 Root 读取 `/data/adb/lspd/log/modules_*.log` 最新模块日志与已安装的 KernelSU/Zygisk 模块列表，\n    快速验证 Hook 是否生效、是否有 StackOverflowError / ClassNotFoundException 等异常！\n    ",
+      "description": "\n    【LSPosed / Xposed / KernelSU 专属调试工具】\n    直接通过 Root 读取 `/data/adb/lspd/log/modules_*.log` 最新模块日志、LSPosed 模块启用状态与作用域 (`modules_config.db`)\n    以及已安装的 KernelSU/Zygisk 模块列表，快速排查模块未勾选作用域、Hook 未注入或异常堆栈！\n    ",
       "inputSchema": {
         "properties": {
           "keyword": {
             "default": "",
-            "description": "可选：过滤 LSPosed 日志中的关键词（如模块名、宿主包名、Hook 标记）",
+            "description": "可选：过滤 LSPosed 日志与模块/作用域列表中的关键词（如模块名、宿主包名、Hook 标记）",
             "title": "Keyword",
             "type": "string"
           },
@@ -904,6 +916,12 @@
             "default": false,
             "description": "是否读取 LSPosed 框架底层 verbose 日志，默认 False 读模块日志",
             "title": "Include Verbose",
+            "type": "boolean"
+          },
+          "include_modules": {
+            "default": true,
+            "description": "是否只读解析 `/data/adb/lspd/config/modules_config.db` 返回已安装 Xposed 模块启用状态与作用域，默认 True",
+            "title": "Include Modules",
             "type": "boolean"
           }
         },
@@ -1120,12 +1138,22 @@
     },
     {
       "name": "device_doctor",
-      "description": "Probe actual Root UID, ROM/SDK, installed command/dependency capabilities. initialize_u2 starts the UIAutomator2 helper and resets a failed connection.",
+      "description": "Probe actual Root UID, ROM/SDK, reverse-engineering env (LSPosed/KSU/Frida), native input daemon and dependency capabilities. initialize_u2 resets/connects UIAutomator2; start_native_input auto-deploys & starts pfdaemon (/dev/input root fast tap/swipe); cleanup_forwards removes stale pfdaemon ADB port forwards.",
       "inputSchema": {
         "properties": {
           "initialize_u2": {
             "default": false,
             "title": "Initialize U2",
+            "type": "boolean"
+          },
+          "start_native_input": {
+            "default": false,
+            "title": "Start Native Input",
+            "type": "boolean"
+          },
+          "cleanup_forwards": {
+            "default": false,
+            "title": "Cleanup Forwards",
             "type": "boolean"
           }
         },
@@ -1500,7 +1528,7 @@
     },
     {
       "name": "act",
-      "description": "One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y. Returns `effect`, a plain sentence describing what actually happened (navigation, dialog appeared, list scrolled, no visible change) plus the new snapshot_id, so you do NOT need a follow-up perceive call. Set observe=false for tight loops where you will observe later yourself.",
+      "description": "One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y; `scroll` and `key` also work without a selector (and `scroll` with a selector scrolls inside that container's bounds). Set press_enter=true for search/submit after text input; optional settle_ms waits before observing animations. Returns `effect`, a plain sentence describing what actually happened plus the new snapshot_id.",
       "inputSchema": {
         "$defs": {
           "Selector": {
@@ -1856,6 +1884,16 @@
             "default": true,
             "title": "Observe",
             "type": "boolean"
+          },
+          "press_enter": {
+            "default": false,
+            "title": "Press Enter",
+            "type": "boolean"
+          },
+          "settle_ms": {
+            "default": 0,
+            "title": "Settle Ms",
+            "type": "integer"
           }
         },
         "title": "actArguments",
@@ -1869,7 +1907,7 @@
     },
     {
       "name": "learn",
-      "description": "Teach the agent what an app's unnamed controls DO, by probing and remembering. Many apps expose no label for their buttons (measured: 56.7% of tappable controls carry no text/description/id, and some apps report no clickable flag at all), so the only honest way to learn them is to act and observe. This taps one unknown control at a time, diffs the screen before/after, and persists the observed effect (opened a screen / dialog appeared / list scrolled / no visible change) under the current app+activity. Destructive and financial controls (delete, pay, logout, uninstall, password fields) are refused and recorded as refused, never pressed. Results appear as `learned_effect` on later ui_describe calls, so the agent stops guessing. budget = how many controls to probe this call (1-5).",
+      "description": "Teach the agent what an app's unnamed controls DO, by probing and remembering. Many apps expose no label for their buttons (measured: 56.7% of tappable controls carry no text/description/id, and some apps report no clickable flag at all), so the only honest way to learn them is to act and observe. This taps one unknown control at a time (skipping already-learned controls on this package+activity), diffs the screen before/after, and persists the observed effect under the current app+activity. Destructive and financial controls (delete, pay, logout, uninstall, password fields) are refused and recorded as refused, never pressed. Results appear as `learned_effect` on later ui_describe calls. budget = how many controls to probe this call (1-5).",
       "inputSchema": {
         "properties": {
           "budget": {
@@ -1885,6 +1923,16 @@
           "allow_restore": {
             "default": true,
             "title": "Allow Restore",
+            "type": "boolean"
+          },
+          "allow_soft_deny": {
+            "default": false,
+            "title": "Allow Soft Deny",
+            "type": "boolean"
+          },
+          "allow_nav": {
+            "default": false,
+            "title": "Allow Nav",
             "type": "boolean"
           }
         },
@@ -3656,6 +3704,31 @@
                 "title": "Duration Ms",
                 "type": "integer"
               },
+              "scroll_to_text": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Scroll To Text"
+              },
+              "max_scrolls": {
+                "default": 5,
+                "maximum": 100,
+                "minimum": 0,
+                "title": "Max Scrolls",
+                "type": "integer"
+              },
+              "tap_when_found": {
+                "default": false,
+                "title": "Tap When Found",
+                "type": "boolean"
+              },
               "command": {
                 "default": "",
                 "maxLength": 100000,
@@ -4333,6 +4406,31 @@
                 "minimum": 1,
                 "title": "Duration Ms",
                 "type": "integer"
+              },
+              "scroll_to_text": {
+                "anyOf": [
+                  {
+                    "maxLength": 1000,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Scroll To Text"
+              },
+              "max_scrolls": {
+                "default": 5,
+                "maximum": 100,
+                "minimum": 0,
+                "title": "Max Scrolls",
+                "type": "integer"
+              },
+              "tap_when_found": {
+                "default": false,
+                "title": "Tap When Found",
+                "type": "boolean"
               },
               "command": {
                 "default": "",
