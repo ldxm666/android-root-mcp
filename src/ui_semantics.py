@@ -21,7 +21,7 @@ reaches the output, every list is explicitly ordered.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 __all__ = [
     "describe_control",
@@ -721,7 +721,7 @@ def classify_region(
     ``thresholds`` overrides any calibrated constant for this call, so a caller
     on a different panel can retune without editing this module.
     """
-    tune = resolve_thresholds(thresholds)
+    tune = DEFAULT_THRESHOLDS if thresholds is None else resolve_thresholds(thresholds)
     width = int(screen_size[0]) if len(screen_size) > 0 else 0
     height = int(screen_size[1]) if len(screen_size) > 1 else 0
     if width <= 0 or height <= 0:
@@ -787,14 +787,18 @@ def build_spatial_model(
     screen_size: Sequence[int],
     thresholds: Mapping[str, float] | None = None,
     interactive_mode: str = "inferred",
+    *,
+    descriptions: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict:
     """Structure the screen into regions and named control groups.
 
     Single pass, list-based, no nested scans: this runs on every screen the
     agent looks at, so it must stay linear in node count.
     """
-    tune = resolve_thresholds(thresholds)
-    context = build_context(nodes, screen_size)
+    tune = resolve_thresholds(thresholds) if thresholds else None
+    if descriptions is None:
+        context = build_context(nodes, screen_size)
+        descriptions = [describe_control(n, interactive_mode=interactive_mode, context=context) for n in nodes]
     width = int(screen_size[0]) if len(screen_size) > 0 else 0
     height = int(screen_size[1]) if len(screen_size) > 1 else 0
 
@@ -804,7 +808,7 @@ def build_spatial_model(
     nav_controls: dict[str, int] = {}
     scroll_containers: list[int] = []
     dialogs: list[int] = []
-    content_buttons: list[tuple[int, int, str, int]] = []  # (-area, dist, key, index)
+    content_buttons: list[tuple[int, int, str, int, str]] = []
 
     screen_cx, screen_cy = width // 2, height // 2
 
@@ -819,8 +823,8 @@ def build_spatial_model(
             cx, _cy = _center(node)
             bottom_nav.append((cx, index))
 
-        tokens = resolve_resource_hint(_get(node, "resource_id", ""))["tokens"]
-        role, _basis = _derive_role(node, tokens)
+        described = descriptions[position]
+        role = described["role"]
         if role in NAV_ROLES and role not in nav_controls:
             nav_controls[role] = index
         if _has_flag(node, "scrollable"):
@@ -838,21 +842,10 @@ def build_spatial_model(
         ):
             cx, cy = _center(node)
             distance = abs(cx - screen_cx) + abs(cy - screen_cy)
-            semantic_key = describe_control(node, interactive_mode=interactive_mode,
-                                            context=context)["semantic_key"]
-            content_buttons.append((-_area(node), distance, semantic_key, index))
+            content_buttons.append((-_area(node), distance, described["semantic_key"], index, described["label"]))
 
     bottom_nav.sort(key=lambda pair: (pair[0], pair[1]))
-    content_buttons.sort()
-
-    primary_index = content_buttons[0][3] if content_buttons else None
-    primary_label = ""
-    if primary_index is not None:
-        for node in nodes:
-            if _index_of(node) == primary_index:
-                primary_label = describe_control(node, interactive_mode=interactive_mode,
-                                                 context=context)["label"]
-                break
+    primary_index, primary_label = min(content_buttons)[3:] if content_buttons else (None, "")
 
     return {
         "regions": {name: regions[name] for name in REGIONS},
@@ -884,6 +877,8 @@ def find_by_semantics(
     screen_size: Sequence[int] | None = None,
     enabled_only: bool = True,
     interactive_mode: str = "inferred",
+    *,
+    prepared: bool = False,
 ) -> list[dict]:
     """Semantic query over controls. Every supplied filter must match (AND).
 
@@ -891,25 +886,25 @@ def find_by_semantics(
     whether their interactivity is marked as inferred. Filtering by role/label
     is unchanged in either mode.
     """
-    needle_label = label_contains.lower() if label_contains else None
-    needle_text = text_contains.lower() if text_contains else None
-    context = build_context(nodes, screen_size) if screen_size else None
+    needle_label = label_contains.casefold() if label_contains else None
+    needle_text = text_contains.casefold() if text_contains else None
+    context = build_context(nodes, screen_size) if screen_size and not prepared else None
 
     matches: list[dict] = []
     for position, node in enumerate(nodes):
         index = _index_of(node, position)
         if enabled_only and not bool(_get(node, "enabled", True)):
             continue
-        described = describe_control(node, interactive_mode=interactive_mode, context=context)
+        described = node if prepared else describe_control(node, interactive_mode=interactive_mode, context=context)
         if role is not None and described["role"] != role:
             continue
         if semantic_key is not None and described["semantic_key"] != semantic_key:
             continue
         label = described["label"]
         text = str(node.get("text") or "")
-        if needle_label is not None and needle_label not in label.lower():
+        if needle_label is not None and needle_label not in label.casefold():
             continue
-        if needle_text is not None and needle_text not in text.lower():
+        if needle_text is not None and needle_text not in text.casefold():
             continue
         if region is not None:
             if screen_size is None:
@@ -922,6 +917,7 @@ def find_by_semantics(
             "semantic_key": described["semantic_key"],
             "role": described["role"],
             "label": label,
+            "label_source": described["label_source"],
             "confidence": described["confidence"],
         }
         if "interactive_source" in described:
@@ -1045,6 +1041,10 @@ def describe_screen(
     include_containers: bool = False,
     thresholds: Mapping[str, float] | None = None,
     interactive_mode: str = "inferred",
+    *,
+    prepared: bool = False,
+    role_filter: str | None = None,
+    region_filter: str | None = None,
 ) -> dict:
     """Token-efficient, LLM-facing view of one screen.
 
@@ -1059,11 +1059,18 @@ def describe_screen(
     """
     if interactive_mode not in INTERACTIVE_MODES:
         raise ValueError(f"interactive_mode must be one of {INTERACTIVE_MODES}")
-    tune = resolve_thresholds(thresholds)
-    context = build_context(nodes, screen_size)
-    width, height = context["screen_size"]
+    # Captured nodes already carry the inferred fields for this screen size.
+    # Raw callers still get a full inference pass, shared with the spatial model.
+    descriptions = nodes
+    if not prepared:
+        context = build_context(nodes, screen_size)
+        descriptions = [describe_control(n, interactive_mode=interactive_mode, context=context) for n in nodes]
+    spatial = build_spatial_model(nodes, screen_size, thresholds, interactive_mode, descriptions=descriptions)
+    width, height = spatial["screen_size"]
+    region_by_index = {i: r for r, members in spatial["regions"].items() for i in members}
+    role_filter = role_filter.casefold() if role_filter else None
 
-    rows: list[tuple[tuple[int, int, int, int], dict]] = []
+    rows: list[tuple[tuple[int, int, int, int], int]] = []
     package_counts: dict[str, int] = {}
     input_count = 0
     nav_count = 0
@@ -1075,10 +1082,18 @@ def describe_screen(
 
     for position, node in enumerate(nodes):
         index = _index_of(node, position)
-        described = describe_control(node, interactive_mode=interactive_mode,
-                                     context=context)
+        described = descriptions[position]
         role = described["role"]
         source = described["interactive_source"]
+        region = region_by_index[index]
+        matches_filter = (not role_filter or role.casefold() == role_filter) and (
+            not region_filter or region == region_filter
+        )
+        if matches_filter and (source or (include_containers and role == "container")):
+            left, top, _, _ = _bounds(node)
+            source_rank = 0 if source == "flag" else 1 if source else 2
+            rank = (_REGION_ORDER.get(region, 2), source_rank, top, left)
+            rows.append((rank, position))
         if not source:
             continue
         # No wrapper guard is needed here: _infer_reason already refuses any node
@@ -1088,7 +1103,6 @@ def describe_screen(
         interactive_total += 1
         if source == "inferred":
             inferred_interactive += 1
-        region = classify_region(node, (width, height), tune)
         if role in _INPUT_ROLES:
             input_count += 1
         if role in NAV_ROLES or region == "bottom_nav":
@@ -1104,29 +1118,28 @@ def describe_screen(
         if package:
             package_counts[package] = package_counts.get(package, 0) + 1
 
-        left, top, _right, _bottom = _bounds(node)
-        # OS-confirmed controls sort ahead of deduced ones at equal region.
-        source_rank = 0 if source == "flag" else 1
-        rank = (_REGION_ORDER.get(region, 2), source_rank, top, left)
-        rows.append((rank, _control_row(index, described, node, region, source)))
-
     rows.sort(key=lambda pair: pair[0])
 
-    omitted = max(0, len(rows) - max(0, int(max_controls)))
-    visible = [row for _rank, row in rows[: max(0, int(max_controls))]]
+    limit = max(0, int(max_controls))
+    omitted = max(0, len(rows) - limit)
+    visible = []
+    for _, position in rows[:limit]:
+        node = nodes[position]
+        index = _index_of(node, position)
+        described = descriptions[position]
+        visible.append(_control_row(index, described, node, region_by_index[index], described["interactive_source"]))
 
-    spatial = build_spatial_model(nodes, (width, height), tune)
     # Only real labels belong in a labels list. An internal "#41" index is not a
     # name and must never be presented as one; unlabelled tabs are counted in
     # bottom_nav_unlabeled instead so the information is not lost.
     bottom_labels: list[str] = []
     bottom_unlabeled = 0
-    by_index = {_index_of(node, position): node for position, node in enumerate(nodes)}
+    by_index = {_index_of(node, position): descriptions[position] for position, node in enumerate(nodes)}
     for index in spatial["bottom_nav_controls"]:
         node = by_index.get(index)
         if node is None:
             continue
-        label = describe_control(node)["label"]
+        label = node["label"]
         if label:
             bottom_labels.append(label)
         else:
@@ -1139,7 +1152,7 @@ def describe_screen(
         main_package = sorted(package_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
     summary_bits = [
-        f"{_package_label(main_package)}: {len(rows)} controls",
+        f"{_package_label(main_package)}: {interactive_total} controls",
         f"{input_count} input" + ("s" if input_count != 1 else ""),
         f"{nav_count} nav",
     ]
@@ -1193,24 +1206,20 @@ def _control_row(
 ) -> dict:
     """Compact control row: empty fields are omitted, never padded."""
     row: dict[str, Any] = {"index": index, "role": described["role"]}
-    if described["label"]:
-        row["label"] = described["label"]
-        row["label_source"] = described["label_source"]
+    row["label"] = described["label"]
+    row["label_source"] = described["label_source"]
     # Always a list, never null: a caller must be able to iterate unconditionally.
     row["actions"] = [a for a in described["actions"] if a != "read"]
     row["semantic_key"] = described["semantic_key"]
     row["center"] = list(_center(node))
-    state = {
-        k: v
-        for k, v in described["state"].items()
-        if k in ("checked", "selected", "focused") and v
-    }
-    if not described["state"]["enabled"]:
+    flags = described.get("state", node)
+    state = {k: True for k in ("checked", "selected", "focused") if flags.get(k)}
+    if not flags.get("enabled", True):
         state["enabled"] = False
     if state:
         row["state"] = state
     row["region"] = region
-    if described["confidence"] < 0.5:
+    if described["confidence"] < 0.5 or source == "inferred":
         row["confidence"] = described["confidence"]
     # Always present: "flag" (the OS said so) or "inferred" (we deduced it).
     row["interactive_source"] = described.get("interactive_source") or source

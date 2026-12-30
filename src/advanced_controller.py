@@ -282,7 +282,10 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
             d = uiautomator2.connect(self.serial)
             d.settings["wait_timeout"] = 0
             info = d.info
-            self._screen_size = (info.get("displayWidth", 1080), info.get("displayHeight", 2400))
+            if info.get("displayWidth") and info.get("displayHeight"):
+                self._screen_size = (int(info["displayWidth"]), int(info["displayHeight"]))
+                self._screen_size_known = True
+                self._last_rotation = info.get("displayRotation")
             self._u2_device = d
             self._u2_error = ""
             return d
@@ -303,13 +306,37 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
             "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
         )
         last = None
+        # A connected UiAutomator session already has an ADB client. Its shell
+        # runs independently of the hierarchy RPC. Never connect just for this
+        # probe, and keep the subprocess path for old clients and broken links.
+        shell = getattr(self._u2_device, "shell", None)
+        deadline = time.monotonic() + 3.0
+        if self._operation_deadline is not None:
+            deadline = min(deadline, self._operation_deadline)
         for cmd in probes:
-            r = self.shell_result(cmd, timeout=5, max_bytes=16384)
-            last = r
-            found = re.search(pattern, r.text)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            output = None
+            if shell is not None:
+                try:
+                    response = shell(cmd + " | head -c 16384", timeout=min(1.5, remaining))
+                    if response.exit_code == 0:
+                        output = response.output
+                except Exception:
+                    shell = None
+            if output is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                last = self.shell_result(cmd, timeout=remaining, max_bytes=16384)
+                output = last.text
+            found = re.search(pattern, output)
             if found:
                 pkg, activity = found.groups()
                 return {"package": pkg, "activity": pkg + activity if activity.startswith(".") else activity}
+        if self._operation_deadline is not None and time.monotonic() >= self._operation_deadline:
+            raise AutomationError("Workflow deadline reached", "WORKFLOW_TIMEOUT")
         raise DeviceError("Cannot determine foreground activity", result=last.as_dict() if last else {})
 
     def shell_batch(self, commands, root=False, stop_on_error=True, timeout=30, max_output_bytes=1_048_576):
@@ -611,6 +638,7 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
                 if w and h:
                     self._screen_size = (int(w), int(h))
                     self._screen_size_known = True
+                    self._last_rotation = info.get("displayRotation")
             except Exception as exc:
                 self._u2_error = str(exc)
                 self.reset_u2()
@@ -625,7 +653,8 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
         if not info and parsed.get("screen"):
             m = re.findall(r"(\d+)x(\d+)", parsed["screen"])
             if m:
-                self._screen_size = tuple(map(int, m[-1]))
+                size = tuple(map(int, m[-1]))
+                self._screen_size = size[::-1] if self._last_rotation in (1, 3) else size
         root = self.shell_result("id", root=True, timeout=8)
         try:
             current = self.foreground()

@@ -61,11 +61,11 @@ logger = logging.getLogger("android_root_mcp")
 mcp = FastMCP(
     "android-root-mcp",
     instructions=(
-        "Android Root MCP v2.2：OS 语义感知、单往返交互+差异、安全试探学习、可保存条件工作流、单次 ADB 批处理、Root 数据/系统管理、LSPosed/逆向联调与 WebView DOM。\n"
+        "Android Root MCP v2.3：OS 语义感知、单往返交互+差异、安全试探学习、可保存条件工作流、单次 ADB 批处理、Root 数据/系统管理、LSPosed/逆向联调与 WebView DOM。\n"
         "核心铁律：\n"
         "1. 严禁『走一步截一张图猜像素坐标』！优先调用 `ui_describe`（按系统语义返回 role/label/actions/semantic_key/region）或 `get_ui_tree` / `ui_snapshot` 理解屏幕。\n"
-        "2. 单步交互优先用 `act`（一次往返同时执行操作并返回实际界面变化 `effect` 与新 `snapshot_id`）；可预判的连续多步优先用 `run_workflow` 或 `batch_ui_actions` 一次性批量完成，用条件等待替代固定 sleep。\n"
-        "3. `tap_element`、`input_text`、`swipe_screen`、`press_key` 默认 `return_ui_after=False` 以省上下文与耗时；需要观察变化请用 `act(observe=True)` 或 `ui_snapshot(since_snapshot_id=...)` 增量差异。\n"
+        "2. 单步交互用 `act(return_controls=12)` 一次获取动作效果和下一页控件。若返回 OBSERVATION_FAILED，先刷新确认结果，避免重复操作。连续多步可用 `run_workflow` 和条件等待。\n"
+        "3. 用 `ui_query(snapshot_id=...)` 查询刚读过的那一帧。跟随用户手动操作时，用 `ui_snapshot(since_snapshot_id=..., delta_only=True, sync_ms=500)` 等待界面变化。需要防止误触时给选择器附上 snapshot_id。\n"
         "4. 若屏幕存在大量系统未命名的图标/自绘行，调用 `learn` 安全试探并持久化效果（自动拒绝删除/支付/注销/密码类目标）。\n"
         "5. 进行 Android 逆向或 LSPosed/KernelSU 调试时，优先使用 `inspect_lsposed`（含模块启用状态与作用域）、`read_logcat_smart`、`deploy_and_verify_apk`、`inspect_app_data`、`shared_preferences`、`sqlite_database`、`app_action(action='info')` 与 `device_doctor(start_native_input=True)`。"
     ),
@@ -251,7 +251,7 @@ def tap_element(
     ] = 0,
     return_ui_after: Annotated[
         bool,
-        Field(description="点击后是否附带完整新界面 UI 树。默认 False——这次重抓是全流程里最贵的一步（全树约 200ms + 大量上下文）；连续点击时保持 False，需要看变化用 ui_snapshot(since_snapshot_id=...) 只取差异"),
+        Field(description="点击后是否附带新界面 UI 摘要。需要增量时用 ui_snapshot(since_snapshot_id=..., delta_only=True)"),
     ] = False,
 ) -> str:
     """
@@ -292,7 +292,7 @@ def input_text(
     ] = None,
     clear_first: Annotated[bool, Field(description="输入前是否清空原有内容，默认 True")] = True,
     press_enter: Annotated[bool, Field(description="输入完成后是否自动按下回车/搜索键，默认 False")] = False,
-    return_ui_after: Annotated[bool, Field(description="输入后是否附带完整 UI 树。默认 False——每次重抓全树约 200ms 并吃掉大量上下文；要看结果用 ui_snapshot(since_snapshot_id=...) 只取差异")] = False,
+    return_ui_after: Annotated[bool, Field(description="输入后是否附带 UI 摘要。需要增量时用 ui_snapshot(since_snapshot_id=..., delta_only=True)")] = False,
 ) -> str:
     """
     极速中文/Unicode 文本输入工具。

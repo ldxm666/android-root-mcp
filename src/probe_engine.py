@@ -15,7 +15,6 @@ control that deletes data or spends money.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping, Sequence
 
 #: How many concrete pieces of evidence to keep. Enough to explain the change,
@@ -227,7 +226,6 @@ def diff_screens(
         kinds.append("navigation")
         detail["from"] = {"package": old_pkg, "activity": old_act}
         detail["to"] = {"package": new_pkg, "activity": new_act}
-        changed_activity = new_act or new_pkg
         evidence.append("activity {!r} -> {!r}".format(old_act or old_pkg, new_act or new_pkg))
 
     # -- 2. dialogs: a panel appeared or vanished. ----------------------------
@@ -244,6 +242,7 @@ def diff_screens(
 
     # -- 3. state and text edits on nodes present in both. -------------------
     selection_changes: list[str] = []
+    state_changes: list[str] = []
     text_changes: list[str] = []
     for key in common:
         old, new = old_map[key], new_map[key]
@@ -251,6 +250,11 @@ def diff_screens(
             if bool(old.get(flag)) != bool(new.get(flag)):
                 selection_changes.append("{} {} {} -> {}".format(
                     flag, _evidence_of(new), bool(old.get(flag)), bool(new.get(flag))))
+        for flag in ("focused", "enabled"):
+            was = bool(old.get(flag, flag == "enabled"))
+            now = bool(new.get(flag, flag == "enabled"))
+            if was != now:
+                state_changes.append(f"{flag} {_evidence_of(new)} {was} -> {now}")
         if _text_of(old) != _text_of(new) and not navigation:
             text_changes.append("{!r} -> {!r}".format(_text_of(old)[:40], _text_of(new)[:40]))
     if selection_changes:
@@ -295,6 +299,10 @@ def diff_screens(
         for key in disappeared[:MAX_EVIDENCE // 2]:
             evidence.append("removed: " + _evidence_of(old_map[key]))
 
+    if state_changes:
+        kinds.append("state_changed")
+        evidence.extend(state_changes[:MAX_EVIDENCE // 2])
+
     # -- 7. nothing detectable at all. --------------------------------------
     if not kinds:
         kinds.append("no_visual_change")
@@ -302,14 +310,14 @@ def diff_screens(
     # Order the claims by strength so the primary kind is the strongest one.
     order = ["navigation", "dialog_appeared", "dialog_dismissed", "selection_changed",
              "text_changed", "scrolled", "content_replaced", "content_changed",
-             "no_visual_change"]
+             "state_changed", "no_visual_change"]
     kinds.sort(key=lambda k: order.index(k) if k in order else len(order))
 
     return {
         "kind": kinds[0],
         "kinds": kinds,
         "changed_count": len(appeared) + len(disappeared)
-                          + len(text_changes) + len(selection_changes),
+                          + len(text_changes) + len(selection_changes) + len(state_changes),
         "appeared": len(appeared),
         "disappeared": len(disappeared),
         "matched": len(common),
@@ -331,18 +339,20 @@ def summarize_effect(diff: Mapping[str, Any]) -> str:
         target = act[1] or ((nav.get("package") or ["", ""])[1])
         return "opened a different screen (activity changed to {})".format(target or "unknown")[:200]
     if kind == "dialog_appeared":
-        labels = [l for l in (diff.get("dialog_labels") or []) if l]
+        labels = [label for label in (diff.get("dialog_labels") or []) if label]
         if labels:
             return "dialog appeared: {}".format(labels[0])[:200]
         return "a dialog-like panel appeared (unlabelled)"
     if kind == "dialog_dismissed":
-        labels = [l for l in (diff.get("dialog_labels") or []) if l]
+        labels = [label for label in (diff.get("dialog_labels") or []) if label]
         if labels:
             return "dialog dismissed: {}".format(labels[0])[:200]
         return "a dialog-like panel disappeared"
     if kind == "selection_changed":
         return "a selection state toggled ({})".format(
             "; ".join(diff.get("evidence") or []) or "checked/selected changed")[:200]
+    if kind == "state_changed":
+        return "control state changed (" + ", ".join(diff.get("evidence") or [])[:170] + ")"
     if kind == "text_changed":
         return "text content changed on {} control(s)".format(
             sum(1 for e in (diff.get("evidence") or []) if "->" in e))

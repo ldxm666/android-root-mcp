@@ -109,11 +109,55 @@ act(action, selector | x/y, value, observe=True)
              "effect_detail": {...}, "snapshot_id": ..., "current_package": ... }
 ```
 
-The comparison baseline is the snapshot already cached from the caller's last
-observation, so reporting the consequence costs **one** capture, not two.
-Measured `act + observe`: **231 ms** total.
+### Live reads and pinned queries
 
-Verified: `act(key="HOME")` → `navigation` effect, package `com.miui.home`.
+The server reads the foreground activity and the hierarchy concurrently under
+one device lock. A live read always asks the device. Matching device, package,
+activity, sanitized XML and screen dimensions allow reuse of parsed nodes.
+The last eight distinct snapshot IDs are available to `ui_describe(snapshot_id=...)`
+and `ui_query(snapshot_id=...)`. These return `reused_snapshot=true` and the
+sample age in milliseconds. They leave the live action target unchanged.
+
+Observed selector actions resolve the target on a live frame and use that
+frame as the baseline. A read or an already satisfied check uses just that
+sample. Keys, coordinates and global scrolling may use a clean baseline up to
+500 ms old. A selector carrying `snapshot_id` must match a live capture.
+The server rejects stale targets before input. Without observation, exact
+selectors retain the native lookup path.
+
+After an action, `sync_ms` defaults to 250. The server samples immediately
+after any requested `settle_ms`, then polls only while the frame is unchanged.
+Set `sync_ms=0` for a single sample. `return_controls=12` includes up to twelve
+controls from the reported frame in `post_ui`. If observation fails after
+input, `action_success=true` accompanies `OBSERVATION_FAILED`. Refresh before
+deciding whether to take any further action.
+
+To follow a human interaction, call
+`ui_snapshot(since_snapshot_id=sid, delta_only=True, sync_ms=500)`.
+The first change ends the wait. A timeout returns the latest valid sample
+with `sync.status="timeout"`. An expired baseline returns the normal page
+with `diff.available=false`. Diff lists cover the whole tree and each uses
+`max_elements` as its limit. Use the new ID for the next call. Polling holds
+the device lock for up to the requested window (0–5000 ms) plus any in-flight
+read. To confirm a particular destination, wait for its selector.
+
+**Read-only measurements on December 30, 2026.** Xiaomi 2210132C, portrait,
+21 nodes on an unchanged screen. Median milliseconds per warm ToolGate call,
+compared with commit `9afcf1a`. Each run started with a separate warm-up.
+
+| Call | Samples per run | Before | After |
+|---|---:|---:|---:|
+| `ui_snapshot(compact=True, max_elements=4)` | 6 | 245.5 | 106.5 |
+| `ui_describe(max_controls=10)` | 5 | 256 | 116 |
+| `act(action="read")` with index and snapshot ID | 5 | 441 | 126 |
+| `ui_describe(max_controls=10, snapshot_id=sid)` | 7 | — | 14 |
+
+An intermediate run included one 21,006 ms read. Its cause was unconfirmed.
+Twelve follow-up reads took 92–133 ms. The final build also shares one
+three-second probe budget across foreground fallbacks and logs slow
+hierarchy and foreground timings. These samples exclude cold starts.
+Rotation, delayed transitions and input dispatch were exercised with test
+fixtures. Live tap latency and animation completion were not measured here.
 
 ## Layer 3 — Learning: probe and remember (`src/probe_engine.py`, `src/control_memory.py`)
 
@@ -127,7 +171,7 @@ they tap it and remember. So:
    Absence of a `clickable` flag is **not** grounds for refusal; that is the
    condition being resolved.
 3. `diff_screens` classifies the consequence: `navigation` / `dialog_appeared` /
-   `dialog_dismissed` / `scrolled` / `selection_changed` / `content_changed` /
+   `dialog_dismissed` / `scrolled` / `selection_changed` / `state_changed` / `content_changed` /
    `no_visual_change`. Any node added or removed is always reported —
    `no_visual_change` strictly means nothing detectable differs.
 4. `display` note: `no_visual_change` is stored as an honest observation which

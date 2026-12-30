@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -11,9 +12,12 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from .models import Condition, FormField, Selector, Workflow, WorkflowStep, normalize_legacy_steps
+
+logger = logging.getLogger(__name__)
 
 
 class AutomationError(RuntimeError):
@@ -36,7 +40,7 @@ except Exception:  # pragma: no cover - engine is additive, never required
     _semantics = None
 
 
-def enrich_nodes(nodes: list) -> list:
+def enrich_nodes(nodes: list, screen_size=None) -> list:
     """Attach OS-derived semantics to every node in place.
 
     ``role`` / ``label`` / ``actions`` / ``semantic_key`` are derived from what
@@ -48,19 +52,20 @@ def enrich_nodes(nodes: list) -> list:
     if _semantics is None or not nodes:
         return nodes
     try:
+        context = _semantics.build_context(nodes, screen_size) if screen_size else None
         for node in nodes:
-            info = _semantics.describe_control(node)
-            node["role"] = info.get("role", "")
-            node["label"] = info.get("label", "")
-            node["label_source"] = info.get("label_source", "")
-            node["actions"] = info.get("actions", [])
-            node["semantic_key"] = info.get("semantic_key", "")
+            info = _semantics.describe_control(node, interactive_mode="inferred", context=context)
+            for key in ("role", "label", "label_source", "actions", "semantic_key",
+                        "interactive_source", "confidence", "needs_probe"):
+                if key in info:
+                    node[key] = info[key]
     except Exception:
         pass
     return nodes
 
 
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
 def sanitize_ui_xml(xml: str) -> str:
@@ -82,6 +87,8 @@ class AutomationMixin:
     def init_automation(self):
         self._snapshots = OrderedDict()
         self._current_snapshot = None
+        self._last_elements = []
+        self._last_dump_time = 0.0
         self._ui_dirty = True
         self._screen_size_known = False
         self._last_rotation = None
@@ -102,12 +109,20 @@ class AutomationMixin:
         d = self.u2
         if d is not None:
             try:
-                xml = d.dump_hierarchy(compressed=False)
-                if xml and "<hierarchy" in xml:
-                    # u2.app_current() may call `dumpsys activity top`, which
-                    # blocks while the foreground app serializes its full view
-                    # tree. Use the small activity-manager state dump instead.
-                    return xml, "uiautomator2", self._safe_foreground()
+                # Both reads finish inside the device lock. Never let a worker
+                # outlive this sample or race a serial change / UI mutation.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ui-foreground") as pool:
+                    started = time.perf_counter()
+                    foreground = pool.submit(self._safe_foreground)
+                    xml = d.dump_hierarchy(compressed=False)
+                    tree_done = time.perf_counter()
+                    if xml and "<hierarchy" in xml and "<node" in xml:
+                        current = foreground.result(timeout=12)
+                        finished = time.perf_counter()
+                        if finished - started > 1:
+                            logger.warning("Slow UI sample: hierarchy %.0f ms, additional foreground wait %.0f ms",
+                                           (tree_done - started) * 1000, (finished - tree_done) * 1000)
+                        return xml, "uiautomator2", current
             except Exception:
                 self.reset_u2()
         # /dev/tty is not available on all ROMs. Use a unique temporary file.
@@ -124,47 +139,55 @@ class AutomationMixin:
             )
             r = self.shell_result(cmd, root=use_root, timeout=15, max_bytes=8 * 1024 * 1024)
             last_result = r
-            if r.success and not r.truncated and "<hierarchy" in r.text:
-                raw = sanitize_ui_xml(r.text)
-                return raw, "adb_root" if use_root else "adb", self._safe_foreground()
+            if r.success and not r.truncated:
+                raw = r.text
+                if "<hierarchy" in raw and "<node" in raw:
+                    return raw, "adb_root" if use_root else "adb", self._safe_foreground()
         raise AutomationError(
             "Unable to read UI hierarchy",
             "UI_UNAVAILABLE",
             result=last_result.as_dict() if last_result else {},
         )
 
-    def _capture_ui(self) -> dict:
-        t0 = time.monotonic()
-        xml, engine, current = self._read_hierarchy()
-        xml = sanitize_ui_xml(xml)
+    def _read_wm_size(self):
+        """wm size reports natural orientation. Prefer an active override."""
+        wm = self.shell_result("wm size", timeout=3, max_bytes=4096)
+        sizes = re.findall(r"(\d+)x(\d+)", wm.text) if wm.success else []
+        if sizes:
+            size = tuple(map(int, sizes[-1]))
+            if min(size) > 0:
+                self._screen_size = size[::-1] if self._last_rotation in (1, 3) else size
+                self._screen_size_known = True
+
+    def _parse_hierarchy(self, xml: str, engine: str) -> tuple[list, Optional[int]]:
         try:
             root = ET.fromstring(xml)
         except ET.ParseError as exc:
             self.invalidate_ui()
             raise AutomationError(f"Malformed UI XML: {exc}", "UI_PARSE_ERROR") from exc
         rot_raw = root.attrib.get("rotation")
-        rotation = int(rot_raw) if isinstance(rot_raw, str) and rot_raw.isdigit() else None
+        rotation = int(rot_raw) if rot_raw in ("0", "1", "2", "3") else None
         if rotation is not None:
             prev_rot = getattr(self, "_last_rotation", None)
-            if prev_rot is not None and (prev_rot % 2) != (rotation % 2):
-                w, h = self._screen_size
-                self._screen_size = (h, w)
-                self._screen_size_known = False
+            if prev_rot in (0, 1, 2, 3) and (prev_rot % 2) != (rotation % 2):
+                self._screen_size = self._screen_size[::-1]
             self._last_rotation = rotation
+        if engine in ("adb", "adb_root") and not self._screen_size_known:
+            self._read_wm_size()
         nodes = []
 
         def walk(element, path="0", parent=None):
             next_parent = parent
             if element.tag == "node":
                 a = element.attrib
-                match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", a.get("bounds", ""))
+                match = _BOUNDS_RE.fullmatch(a.get("bounds", ""))
                 if match:
                     left, t, r, b = map(int, match.groups())
                     if r > left and b > t:
                         cls = a.get("class", "")
                         states = {k: a.get(k, "false") == "true" for k in (
                             "clickable", "long-clickable", "scrollable", "checkable",
-                            "checked", "focused", "selected", "password",
+                            "checked", "focused", "selected", "password", "focusable",
                         )}
                         states["enabled"] = a.get("enabled", "true") == "true"
                         flags = [short for key, short in (
@@ -180,7 +203,7 @@ class AutomationMixin:
                             "index": len(nodes), "key": path, "parent": parent,
                             "class": cls.rsplit(".", 1)[-1], "full_class": cls,
                             "text": a.get("text", ""), "desc": a.get("content-desc", ""),
-                            "hint": a.get("hint", ""), "resource_id": a.get("resource-id", ""),
+                            "hint": a.get("hint") or a.get("hint-text", ""), "resource_id": a.get("resource-id", ""),
                             "id": a.get("resource-id", "").rsplit("/", 1)[-1],
                             "package": a.get("package", ""), "bounds": [left, t, r, b],
                             "center": [(left + r) // 2, (t + b) // 2],
@@ -192,13 +215,35 @@ class AutomationMixin:
                 walk(child, f"{path}.{i}", next_parent)
 
         walk(root)
-        enrich_nodes(nodes)
-        digest = hashlib.sha256(((self.serial or "") + "\0" + xml).encode("utf-8")).hexdigest()[:24]
+        if not nodes:
+            raise AutomationError("Hierarchy contains no visible nodes", "UI_UNAVAILABLE")
+        enrich_nodes(nodes, self._screen_size)
+        return nodes, rotation
+
+    def _capture_ui(self) -> dict:
+        # A failed read must not leave a previously observed index actionable.
+        self.invalidate_ui()
+        t0 = time.perf_counter()
+        xml, engine, current = self._read_hierarchy()
+        xml = sanitize_ui_xml(xml)
+        identity = (self.serial or "", current.get("package") or "", current.get("activity") or "", xml)
+        digest = hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:24]
+        cached = self._snapshots.get(digest)
+        # Always check the device. Only reuse CPU work when the *new* sample
+        # is byte-identical and the spatial context has not changed.
+        reused = bool(cached and cached["screen_size"] == list(self._screen_size))
+        if reused:
+            nodes, rotation = cached["elements"], cached["rotation"]
+            self._last_rotation = rotation
+        else:
+            nodes, rotation = self._parse_hierarchy(xml, engine)
         snapshot = {
             "success": True, "snapshot_id": digest, "engine": engine,
             "current_package": current.get("package", ""), "current_activity": current.get("activity", ""),
-            "rotation": rotation,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+            "rotation": rotation, "screen_size": list(self._screen_size),
+            "reused_parse": reused, "_captured_at": time.monotonic(),
+            "_prepared": "interactive_source" in nodes[-1],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
             "elements": nodes, "xml": xml,
         }
         self._last_elements = nodes
@@ -210,6 +255,45 @@ class AutomationMixin:
         while len(self._snapshots) > 8:
             self._snapshots.popitem(last=False)
         return snapshot
+
+    def _read_snapshot(self, snapshot_id: Optional[str]) -> dict:
+        """Explicitly pinned reads never move the live action cursor."""
+        if snapshot_id is None:
+            return self._capture_ui()
+        snapshot = self._snapshots.get(snapshot_id)
+        if snapshot is None:
+            raise AutomationError("Snapshot expired. Request a fresh page.", "STALE_SNAPSHOT")
+        return snapshot
+
+    def _observe_change(self, previous: Optional[dict], sync_ms: int) -> tuple[dict, dict]:
+        """Take at least one live sample. Only repeat reads, never the action."""
+        started = time.monotonic()
+        deadline = started + sync_ms / 1000
+        samples = 0
+        while True:
+            sample_start = time.monotonic()
+            current = self._capture_ui()
+            samples += 1
+            if previous is None:
+                status = "no_baseline"
+                break
+            if current["snapshot_id"] != previous["snapshot_id"]:
+                status = "changed"
+                break
+            if not sync_ms:
+                status = "unchanged"
+                break
+            now = time.monotonic()
+            # Account for transport time. Never queue a stream of reads on a
+            # slow ROM. A single in-flight read can outlast the polling window.
+            pause = max(0, 0.04 - (now - sample_start))
+            if now + pause >= deadline:
+                status = "timeout"
+                break
+            if pause:
+                time.sleep(pause)
+        return current, {"status": status, "samples": samples,
+                         "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
 
     @staticmethod
     def _summarize(nodes) -> str:
@@ -232,40 +316,60 @@ class AutomationMixin:
             lines.append(" ".join(parts))
         return "\n".join(lines)
 
-    def ui_snapshot(self, only_interactive=True, keyword="", max_elements=100, include_xml=False, since_snapshot_id=None) -> dict:
-        if not 1 <= max_elements <= 2000:
-            raise ValueError("max_elements must be between 1 and 2000")
-        previous = self._snapshots.get(since_snapshot_id) if since_snapshot_id else None
-        snapshot = self._capture_ui()
+    def _snapshot_page(self, snapshot, only_interactive=True, keyword="", max_elements=100):
         nodes = snapshot["elements"]
+        needle = keyword.casefold()
         filtered = [n for n in nodes if (
-            not only_interactive or n["text"] or n["desc"] or n["hint"] or n["flags"] or n["checkable"]
-        ) and (not keyword or keyword.casefold() in " ".join(str(n[k]) for k in (
+            not only_interactive or n["text"] or n["desc"] or n["hint"] or n["flags"] or n["checkable"] or n["focusable"]
+        ) and (not needle or needle in " ".join(str(n[k]) for k in (
             "text", "desc", "hint", "resource_id", "full_class",
         )).casefold())]
         visible = filtered[:max_elements]
-        result = {k: v for k, v in snapshot.items() if k not in ("xml", "elements")}
-        result.update(
-            total_elements=len(nodes), matched_elements=len(filtered), shown_elements=len(visible),
-            truncated=len(filtered) > max_elements, summary=self._summarize(visible), elements=visible,
-        )
-        if include_xml:
-            result["xml"] = snapshot["xml"]
+        return {
+            **compact_ui(snapshot), "total_elements": len(nodes), "matched_elements": len(filtered),
+            "shown_elements": len(visible), "truncated": len(filtered) > max_elements,
+            "summary": self._summarize(visible), "elements": visible,
+        }
+
+    def ui_snapshot(self, only_interactive=True, keyword="", max_elements=100, include_xml=False,
+                    since_snapshot_id=None, delta_only=False, sync_ms=0) -> dict:
+        if not 1 <= max_elements <= 2000:
+            raise ValueError("max_elements must be between 1 and 2000")
+        if not 0 <= sync_ms <= 5000:
+            raise ValueError("sync_ms must be between 0 and 5000")
+        if (delta_only or sync_ms) and not since_snapshot_id:
+            raise ValueError("delta_only and sync_ms require since_snapshot_id")
+        if delta_only and include_xml:
+            raise ValueError("delta_only cannot include full XML")
+        previous = self._snapshots.get(since_snapshot_id) if since_snapshot_id else None
+        snapshot, sync = self._observe_change(previous, sync_ms)
+        nodes = snapshot["elements"]
+        result = {k: v for k, v in snapshot.items() if k not in ("xml", "elements") and not k.startswith("_")}
+        result["total_elements"] = len(nodes)
+        if sync_ms:
+            result["sync"] = sync
+        if not delta_only or previous is None:
+            result.update(self._snapshot_page(snapshot, only_interactive, keyword, max_elements))
+            if include_xml:
+                result["xml"] = snapshot["xml"]
         if since_snapshot_id:
             if previous is None:
                 result["diff"] = {"available": False, "reason": "Snapshot expired; use this full snapshot"}
+            elif previous["snapshot_id"] == snapshot["snapshot_id"]:
+                result["diff"] = {"available": True, "unchanged": True, "added": [], "removed": [],
+                                  "changed": [], "truncated": False}
             else:
                 old = {n["key"]: n for n in previous["elements"]}
                 new = {n["key"]: n for n in nodes}
-                changes = [
-                    {"key": k, "before": old[k], "after": new[k]} for k in new.keys() & old.keys() if old[k] != new[k]
-                ]
+                added = sorted(new.keys() - old.keys())
+                removed = sorted(old.keys() - new.keys())
+                changes = sorted(k for k in new.keys() & old.keys() if old[k] != new[k])
                 result["diff"] = {
-                    "available": True, "unchanged": previous["snapshot_id"] == snapshot["snapshot_id"],
-                    "added": [new[k] for k in sorted(new.keys() - old.keys())][:max_elements],
-                    "removed": [old[k] for k in sorted(old.keys() - new.keys())][:max_elements],
-                    "changed": sorted(changes, key=lambda n: n["key"])[:max_elements],
-                    "truncated": max(len(new.keys()-old.keys()), len(old.keys()-new.keys()), len(changes)) > max_elements,
+                    "available": True, "unchanged": False,
+                    "added": [new[k] for k in added[:max_elements]],
+                    "removed": [old[k] for k in removed[:max_elements]],
+                    "changed": [{"key": k, "before": old[k], "after": new[k]} for k in changes[:max_elements]],
+                    "truncated": max(len(added), len(removed), len(changes)) > max_elements,
                 }
         return result
 
@@ -276,8 +380,7 @@ class AutomationMixin:
             return {"success": False, "error": str(exc), "code": getattr(exc, "code", "UI_ERROR")}
 
     @staticmethod
-    def _matches(node: dict, selector: Selector) -> bool:
-        predicates = selector.model_dump(exclude_none=True)
+    def _matches(node: dict, predicates: dict) -> bool:
         fields = {"text": "text", "description": "desc", "class_name": "full_class", "package": "package", "hint": "hint"}
         for key, expected in predicates.items():
             if key in fields and node.get(fields[key]) != expected:
@@ -306,10 +409,14 @@ class AutomationMixin:
         return True
 
     def find_elements(self, selector: Selector, fresh=True, max_results=100) -> dict:
-        snapshot = self._capture_ui() if fresh or self._current_snapshot is None else self._current_snapshot
-        if selector.index is not None and selector.snapshot_id != snapshot["snapshot_id"]:
+        snapshot = self._capture_ui() if fresh or self._ui_dirty or self._current_snapshot is None else self._current_snapshot
+        return self._find_in_snapshot(snapshot, selector, max_results)
+
+    def _find_in_snapshot(self, snapshot, selector, max_results=100):
+        if selector.snapshot_id is not None and selector.snapshot_id != snapshot["snapshot_id"]:
             raise AutomationError("UI changed: refresh snapshot or use a semantic selector", "STALE_SNAPSHOT", snapshot_id=snapshot["snapshot_id"])
-        matched = [n for n in snapshot["elements"] if self._matches(n, selector)]
+        predicates = selector.model_dump(exclude_none=True)
+        matched = [n for n in snapshot["elements"] if self._matches(n, predicates)]
         if selector.nth is not None:
             matched = matched[selector.nth:selector.nth+1]
         return {
@@ -355,7 +462,7 @@ class AutomationMixin:
             package, activity = before["current_package"], before["current_activity"]
             screen_size = tuple(self._screen_size)
             controls = engine.describe_screen(
-                before["elements"], screen_size)["controls"]
+                before["elements"], screen_size, prepared=before["_prepared"])["controls"]
             target = _probe.choose_probe_target(
                 controls,
                 memory,
@@ -420,19 +527,30 @@ class AutomationMixin:
         return {"success": True, "rounds": rounds, "memory": memory.stats()}
 
     def act(self, action="tap", selector=None, value="", x=None, y=None, direction="up",
-            duration_ms=None, wait_timeout=3.0, observe=True, press_enter=False, settle_ms=0) -> dict:
-        """One human-shaped verb: do the thing, then report what changed.
-
-        Efficiency contract: the comparison baseline is the snapshot still cached
-        from the caller's last observation, so observing the result costs ONE
-        capture instead of two. The agent gets input and consequence in a single
-        round trip and does not need a follow-up perceive call.
-        """
-        before = self._current_snapshot
-        if observe and before is None:
-            before = self._capture_ui()
+            duration_ms=None, wait_timeout=3.0, observe=True, press_enter=False, settle_ms=0,
+            sync_ms=250, return_controls=0) -> dict:
+        """Resolve on a live frame, act once and optionally observe the result."""
+        started = time.perf_counter()
+        if not 0 <= sync_ms <= 5000 or not 0 <= return_controls <= 100:
+            raise ValueError("sync_ms must be in 0..5000 and return_controls in 0..100")
+        if return_controls and not observe:
+            raise ValueError("return_controls requires observe=true")
+        if action in ("read", "check", "uncheck") and selector is None:
+            raise ValueError(f"{action} requires a selector to read the target state")
+        if (x is None) != (y is None) or (selector is not None and x is not None):
+            raise ValueError("Supply a selector or a complete x/y pair, never both")
         repeatable = ("tap", "long_click", "double_click", "set_text", "append_text",
                       "clear", "check", "uncheck", "read")
+        node = None
+        if selector is not None and action in (*repeatable, "scroll"):
+            # When observing, resolve and diff from the very same fresh frame.
+            # Headless actions keep the lightweight native selector path.
+            node = self.resolve_selector(selector, timeout=wait_timeout, require_snapshot=observe)
+        before = self._current_snapshot
+        if observe and node is None and (
+            self._ui_dirty or not before or time.monotonic() - before["_captured_at"] > 0.5
+        ):
+            before = self._capture_ui()
         if action in repeatable:
             if x is not None and y is not None:
                 if action in ("set_text", "append_text", "clear"):
@@ -448,16 +566,13 @@ class AutomationMixin:
                     self._click_coordinates(int(x), int(y), action,
                                             int(duration_ms) if duration_ms else 600)
                     result = {"success": True, "action": action, "coords": [int(x), int(y)]}
-            elif selector is not None:
-                result = self.element_action(
-                    selector, action, value, wait_timeout, False,
-                    int(duration_ms) if duration_ms else 600, press_enter=press_enter)
+            elif node is not None:
+                result = self._act_on_node(node, action, value, duration_ms or 600, press_enter)
             else:
                 raise ValueError("act requires a selector or explicit x/y coordinates")
         elif action == "scroll":
             swipe_dur = int(duration_ms) if duration_ms else 300
-            if selector is not None:
-                node = self.resolve_selector(selector, timeout=wait_timeout)
+            if node is not None:
                 left, top, right, bottom = node["bounds"]
                 bw, bh = right - left, bottom - top
                 mx, my = (left + right) // 2, (top + bottom) // 2
@@ -500,11 +615,23 @@ class AutomationMixin:
                 "action must be one of tap/long_click/double_click/set_text/append_text/"
                 "clear/check/uncheck/read/scroll/key")
 
-        if not observe:
+        if not observe or not result.get("success"):
+            result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
             return result
-        if settle_ms:
-            time.sleep(max(0, min(int(settle_ms), 5000)) / 1000)
-        after = self._capture_ui()
+        if action == "read" or result.get("changed") is False:
+            after = before
+            result["sync"] = {"status": "not_needed", "samples": 0, "elapsed_ms": 0}
+        else:
+            if settle_ms:
+                time.sleep(max(0, min(int(settle_ms), 5000)) / 1000)
+            try:
+                after, result["sync"] = self._observe_change(before, sync_ms)
+            except Exception as exc:
+                self.invalidate_ui()
+                return {**result, "success": False, "action_success": True, "code": "OBSERVATION_FAILED",
+                        "error": f"Action succeeded but observation failed: {exc}. Refresh before retrying.",
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+                        "observation_code": getattr(exc, "code", "UI_ERROR")}
         effect, sentence = None, ""
         try:
             from . import probe_engine as _probe
@@ -519,34 +646,41 @@ class AutomationMixin:
         result["snapshot_id"] = after["snapshot_id"]
         result["current_package"] = after["current_package"]
         result["current_activity"] = after["current_activity"]
+        if return_controls:
+            try:
+                result["post_ui"] = self._describe_snapshot(after, return_controls)
+            except Exception as exc:
+                result["post_ui"] = {"success": False, "error": str(exc), "code": getattr(exc, "code", "UI_ERROR")}
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
         return result
 
-    def ui_describe(self, max_controls=40, role=None, region=None, include_containers=False) -> dict:
+    def ui_describe(self, max_controls=40, role=None, region=None, include_containers=False,
+                    snapshot_id=None) -> dict:
         """Describe the current screen as OS-reported controls, not pixels.
 
         Every field comes from the accessibility/view hierarchy: class, resource
         name, content description, reported action flags. No OCR, no vision.
         """
+        snapshot = self._read_snapshot(snapshot_id)
+        result = self._describe_snapshot(snapshot, max_controls, role, region, include_containers)
+        if snapshot_id is not None:
+            result.update(reused_snapshot=True, age_ms=round((time.monotonic() - snapshot["_captured_at"]) * 1000))
+        return result
+
+    def _describe_snapshot(self, snapshot, max_controls, role=None, region=None, include_containers=False):
         engine = self._require_semantics()
-        snapshot = self._capture_ui()
         model = engine.describe_screen(
-            snapshot["elements"], tuple(self._screen_size),
+            snapshot["elements"], snapshot["screen_size"], prepared=snapshot["_prepared"],
             max_controls=max_controls, include_containers=include_containers,
+            role_filter=role, region_filter=region,
         )
         controls = model.get("controls") or []
-        if role:
-            wanted = role.casefold()
-            controls = [c for c in controls if str(c.get("role", "")).casefold() == wanted]
-        if region:
-            engine_model = engine.build_spatial_model(snapshot["elements"], tuple(self._screen_size))
-            members = set(engine_model.get("regions", {}).get(region, []))
-            controls = [c for c in controls if c.get("index") in members]
         memory = self._control_memory()
         if memory is not None:
             try:
                 controls = memory.annotate(snapshot["current_package"],
                                            snapshot["current_activity"], controls,
-                                           screen_size=tuple(self._screen_size))
+                                           screen_size=tuple(snapshot["screen_size"]))
                 learned = sum(1 for c in controls if c.get("learned_effect"))
                 if learned:
                     model["learned_controls"] = learned
@@ -581,28 +715,31 @@ class AutomationMixin:
         return model
 
     def ui_query(self, role=None, label_contains=None, text_contains=None, semantic_key=None,
-                 region=None, enabled_only=True, max_results=25) -> dict:
+                 region=None, enabled_only=True, max_results=25, snapshot_id=None) -> dict:
         """Find controls by OS-derived semantics so a replay needs no coordinates."""
         engine = self._require_semantics()
-        snapshot = self._capture_ui()
+        snapshot = self._read_snapshot(snapshot_id)
         matches = engine.find_by_semantics(
             snapshot["elements"], role=role, label_contains=label_contains,
             text_contains=text_contains, semantic_key=semantic_key, region=region,
-            screen_size=tuple(self._screen_size), enabled_only=enabled_only,
+            screen_size=snapshot["screen_size"], enabled_only=enabled_only, prepared=snapshot["_prepared"],
         )
-        return {
+        result = {
             "success": True, "snapshot_id": snapshot["snapshot_id"], "count": len(matches),
             "elements": matches[:max_results], "truncated": len(matches) > max_results,
             "current_package": snapshot["current_package"],
             "current_activity": snapshot["current_activity"],
         }
+        if snapshot_id is not None:
+            result.update(reused_snapshot=True, age_ms=round((time.monotonic() - snapshot["_captured_at"]) * 1000))
+        return result
 
-    def resolve_selector(self, selector: Selector, timeout=3, cancel=None) -> dict:
+    def resolve_selector(self, selector: Selector, timeout=3, cancel=None, *, require_snapshot=False) -> dict:
         deadline = time.monotonic() + timeout
         while True:
             if cancel and cancel.is_set():
                 raise AutomationError("Workflow cancelled", "CANCELLED")
-            found = self._native_find_one(selector)
+            found = None if require_snapshot else self._native_find_one(selector)
             if found is None:
                 found = self.find_elements(selector)
             if found["count"] > 1:
@@ -750,8 +887,20 @@ class AutomationMixin:
         if action not in ("tap", "long_click", "double_click", "set_text", "append_text", "clear", "check", "uncheck", "read"):
             raise ValueError(f"Unknown element action: {action}")
         node = self.resolve_selector(selector, timeout, cancel)
+        result = self._act_on_node(node, action, value, duration_ms, press_enter)
+        if action == "read":
+            return result
+        if return_ui:
+            result["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
+        else:
+            result["observe"] = "ui_snapshot(since_snapshot_id=..., delta_only=True) returns only the delta"
+        return result
+
+    def _act_on_node(self, node, action, value, duration_ms, press_enter):
         if action == "read":
             return {"success": True, "element": node}
+        if action in ("check", "uncheck") and not node["checkable"]:
+            raise AutomationError("Element is not checkable", "NOT_CHECKABLE")
         if action in ("check", "uncheck") and node["checked"] == (action == "check"):
             result = {"success": True, "changed": False, "element": node}
         elif action in ("set_text", "append_text", "clear"):
@@ -760,14 +909,9 @@ class AutomationMixin:
                                           clear_first=action != "append_text", press_enter=press_enter,
                                           return_ui_after=False)
         else:
-            if action in ("check", "uncheck") and not node["checkable"]:
-                raise AutomationError("Element is not checkable", "NOT_CHECKABLE")
-            self._click_coordinates(*node["center"], action=action, duration_ms=duration_ms)
+            gesture = "tap" if action in ("check", "uncheck") else action
+            self._click_coordinates(*node["center"], action=gesture, duration_ms=duration_ms)
             result = {"success": True, "changed": True, "element": node}
-        if return_ui:
-            result["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
-        else:
-            result["observe"] = "ui_snapshot(since_snapshot_id=...) returns only the delta"
         return result
 
     def tap_target(self, index=None, text=None, text_contains=None, resource_id=None, description=None,
@@ -783,7 +927,7 @@ class AutomationMixin:
         if return_ui_after:
             result["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
         else:
-            result["observe"] = "ui_snapshot(since_snapshot_id=...) returns only the delta"
+            result["observe"] = "ui_snapshot(since_snapshot_id=..., delta_only=True) returns only the delta"
         return result
 
     def input_text_fast(self, text, index=None, resource_id=None, hint_or_text=None, clear_first=True,
@@ -864,14 +1008,8 @@ class AutomationMixin:
         self.invalidate_ui()
         return {"success": True, "key": key}
 
-    def swipe_screen(self, direction="up", scale=0.6, x1=None, y1=None, x2=None, y2=None,
-                     duration_ms=300, scroll_to_text=None, max_scrolls=5, return_ui_after=False,
-                     tap_when_found=False):
-        if direction not in ("up", "down", "left", "right"):
-            raise ValueError("direction must be up/down/left/right")
-        if not 0 < scale <= 0.9 or not 1 <= duration_ms <= 10000 or not 0 <= max_scrolls <= 100:
-            raise ValueError("invalid swipe scale/duration/max_scrolls")
-        if not getattr(self, "_screen_size_known", False):
+    def _swipe_points(self, direction, scale):
+        if not self._screen_size_known:
             d = self.u2
             if d is not None:
                 try:
@@ -879,29 +1017,32 @@ class AutomationMixin:
                     self._screen_size_known = True
                 except Exception:
                     self.reset_u2()
-            if not getattr(self, "_screen_size_known", False):
-                wm = self.shell_result("wm size", timeout=5)
-                if wm.success:
-                    m = re.findall(r"(\d+)x(\d+)", wm.text)
-                    if m:
-                        self._screen_size = tuple(map(int, m[-1]))
-                        self._screen_size_known = True
+            if not self._screen_size_known:
+                self._read_wm_size()
         w, h = self._screen_size
         cx, cy = w // 2, h // 2
         dx, dy = int(w * scale / 2), int(h * scale / 2)
         defaults = {"up": (cx, cy+dy, cx, cy-dy), "down": (cx, cy-dy, cx, cy+dy),
                     "left": (cx+dx, cy, cx-dx, cy), "right": (cx-dx, cy, cx+dx, cy)}
+        return defaults[direction]
+
+    def swipe_screen(self, direction="up", scale=0.6, x1=None, y1=None, x2=None, y2=None,
+                     duration_ms=300, scroll_to_text=None, max_scrolls=5, return_ui_after=False,
+                     tap_when_found=False):
+        if direction not in ("up", "down", "left", "right"):
+            raise ValueError("direction must be up/down/left/right")
+        if not 0 < scale <= 0.9 or not 1 <= duration_ms <= 10000 or not 0 <= max_scrolls <= 100:
+            raise ValueError("invalid swipe scale/duration/max_scrolls")
         points = (x1, y1, x2, y2)
         if any(p is not None for p in points) and not all(p is not None for p in points):
             raise ValueError("provide all four coordinates")
-        coords = points if x1 is not None else defaults[direction]
         count = 0
-        last_id = None
+        previous = None
         limit = max_scrolls if scroll_to_text else 1
         needle = scroll_to_text.casefold() if scroll_to_text else None
         while True:
             if needle is not None:
-                snapshot = self._capture_ui()
+                snapshot, _ = self._observe_change(previous, 250 if previous else 0)
                 matches = [
                     n for n in snapshot["elements"]
                     if any(
@@ -915,24 +1056,29 @@ class AutomationMixin:
                         "snapshot_id": snapshot["snapshot_id"], "elements": matches,
                     }
                     if tap_when_found:
-                        target = next(
-                            (n for n in matches if n.get("enabled", True) and n.get("clickable")),
-                            next((n for n in matches if n.get("enabled", True)), matches[0]),
-                        )
+                        enabled = [n for n in matches if n["enabled"]]
+                        if not enabled:
+                            return {**out, "success": False, "code": "ELEMENT_DISABLED", "tapped": False,
+                                    "error": "All matching elements are disabled"}
+                        target = next((n for n in enabled if n["clickable"]), enabled[0])
                         self._click_coordinates(*target["center"])
                         out["tapped"] = True
                         out["tapped_element"] = target
                         out["coords"] = target["center"]
                     if return_ui_after:
-                        out["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
+                        if tap_when_found:
+                            out["post_ui"] = compact_ui(self.dump_ui_elements(max_elements=100))
+                        else:
+                            out["post_ui"] = compact_ui(self._snapshot_page(snapshot))
                     return out
-                if count >= limit or last_id == snapshot["snapshot_id"]:
+                if count >= limit or (previous and previous["snapshot_id"] == snapshot["snapshot_id"]):
                     return {"success": False, "found": False, "scrolls_performed": count,
                             "snapshot_id": snapshot["snapshot_id"],
                             "error": "Target not found before scroll limit/end of content"}
-                last_id = snapshot["snapshot_id"]
+                previous = snapshot
             if count >= limit:
                 break
+            coords = points if x1 is not None else self._swipe_points(direction, scale)
             native = self.native_input()
             routed = False
             if native is not None and native.available():
@@ -942,6 +1088,16 @@ class AutomationMixin:
                     routed = True
                 except Exception:
                     routed = False
+            if not routed:
+                d = self._u2_device
+                if d is not None and hasattr(d, "swipe"):
+                    try:
+                        routed = d.swipe(*coords, duration=duration_ms / 1000) is not False
+                    except Exception as exc:
+                        self.reset_u2()
+                        self.invalidate_ui()
+                        return {"success": False, "code": "GESTURE_STATUS_UNKNOWN", "scrolls_performed": count,
+                                "error": f"Swipe acknowledgement unavailable: {exc}. Refresh before retrying."}
             if not routed:
                 self.require_shell("input swipe " + " ".join(str(int(v)) for v in (*coords, duration_ms)))
             self.invalidate_ui()
@@ -986,6 +1142,7 @@ class AutomationMixin:
                     satisfied = stable >= condition.stable_samples
             except AutomationError as exc:
                 # Failure to observe is NOT proof that an element is gone.
+                previous, stable = None, 0
                 last = {"error": str(exc), "code": exc.code}
                 satisfied = False
             if satisfied:

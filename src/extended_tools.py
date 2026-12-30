@@ -5,7 +5,7 @@ from typing import Any, Optional
 from .models import Condition, FormField, Selector, ShellCommand, Workflow
 
 CAPABILITIES = {
-    "version": "2.2.0",
+    "version": "2.3.0",
     "ui": ["ui_snapshot", "ui_describe", "ui_query", "find_elements", "element_action",
            "act", "wait_for_condition", "fill_form", "perform_gesture"],
     "learning": ["learn"],
@@ -22,7 +22,8 @@ CAPABILITIES = {
     },
     "guidance": [
         "Start with ui_describe: it reads the screen as OS-reported controls (role/label/actions/region) instead of pixels, so understanding a screen needs no screenshot.",
-        "Prefer act() for a single step: it performs the interaction and returns what actually changed, saving a round trip.",
+        "Prefer act(return_controls=12) to get the observed effect and next controls in one call. It never retries an action while waiting for a change.",
+        "Use ui_query(snapshot_id=...) to search that exact frame without device I/O. For live changes use ui_snapshot(since_snapshot_id=..., delta_only=True, sync_ms=500).",
         "Address controls by semantics (role, label_contains, semantic_key) rather than coordinates; semantic_key survives layout changes.",
         "When the OS names nothing, call learn() to probe unnamed controls; destructive and payment controls are refused rather than pressed.",
         "Pre-plan steps once with run_workflow; use shell_batch for independent CLI operations in one ADB round trip.",
@@ -55,9 +56,11 @@ def register_extended_tools(mcp, controller, tool):
 
     @tool
     def ui_snapshot(only_interactive: bool = True, keyword: str = "", max_elements: int = 100,
-                    include_xml: bool = False, since_snapshot_id: Optional[str] = None, compact: bool = True) -> dict[str, Any]:
-        """Fresh semantic UI snapshot with stable document-order indices and snapshot_id. Supply since_snapshot_id for added/removed/changed nodes; compact omits the full element array."""
-        result = controller.ui_snapshot(only_interactive, keyword, max_elements, include_xml, since_snapshot_id)
+                    include_xml: bool = False, since_snapshot_id: Optional[str] = None, compact: bool = True,
+                    delta_only: bool = False, sync_ms: int = 0) -> dict[str, Any]:
+        """Read a live UI frame. With since_snapshot_id, sync_ms (0..5000) polls until the first change and delta_only skips the full summary and elements. Expired baseline returns a fresh page. Diffs cover the entire tree. compact hides the full elements array."""
+        result = controller.ui_snapshot(only_interactive, keyword, max_elements, include_xml, since_snapshot_id,
+                                        delta_only=delta_only, sync_ms=sync_ms)
         if compact:
             result.pop("elements", None)
         return result
@@ -73,8 +76,9 @@ def register_extended_tools(mcp, controller, tool):
     def act(action: str = "tap", selector: Optional[Selector] = None, value: str = "",
             x: Optional[int] = None, y: Optional[int] = None, direction: str = "up",
             duration_ms: Optional[int] = None, wait_timeout: float = 3.0,
-            observe: bool = True, press_enter: bool = False, settle_ms: int = 0) -> dict[str, Any]:
-        """One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y; `scroll` and `key` also work without a selector (and `scroll` with a selector scrolls inside that container's bounds). Set press_enter=true for search/submit after text input; optional settle_ms waits before observing animations. Returns `effect`, a plain sentence describing what actually happened plus the new snapshot_id."""
+            observe: bool = True, press_enter: bool = False, settle_ms: int = 0,
+            sync_ms: int = 250, return_controls: int = 0) -> dict[str, Any]:
+        """Perform tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key once. Use a selector (role, label_contains, semantic_key, text, resource_id) or x/y. read/check/uncheck require a selector. Scroll within a selected container or globally. press_enter submits text. With observe, settle_ms delays sampling and sync_ms (0..5000) polls for the first change, 0 samples once. Returns effect and snapshot_id. return_controls=1..100 adds post_ui from that frame. Never replay on OBSERVATION_FAILED."""
         if not 0 <= wait_timeout <= 300:
             raise ValueError("wait_timeout must be in 0..300")
         if duration_ms is not None and not 1 <= duration_ms <= 10000:
@@ -86,7 +90,8 @@ def register_extended_tools(mcp, controller, tool):
         return controller.act(action=action, selector=selector, value=value, x=x, y=y,
                               direction=direction, duration_ms=duration_ms,
                               wait_timeout=wait_timeout, observe=observe,
-                              press_enter=press_enter, settle_ms=settle_ms)
+                              press_enter=press_enter, settle_ms=settle_ms,
+                              sync_ms=sync_ms, return_controls=return_controls)
 
     @tool
     def learn(budget: int = 2, settle_ms: int = 250, allow_restore: bool = True,
@@ -101,30 +106,30 @@ def register_extended_tools(mcp, controller, tool):
 
     @tool
     def ui_describe(max_controls: int = 40, role: Optional[str] = None, region: Optional[str] = None,
-                    include_containers: bool = False) -> dict[str, Any]:
-        """Read the screen as CONTROLS, not pixels. Each tappable/viewable element is described from what Android itself reports - view class, resource-id name, accessibility description, supported action flags - never from OCR or vision. Returns a one-line summary, an ordered control list with role/label/actions/state, screen structure (top bar, bottom nav, dialogs, scroll containers, primary action), and a coverage line telling you how much the OS actually named. Prefer this over screenshots for understanding a screen."""
+                    include_containers: bool = False, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+        """Read OS-reported controls, roles, labels, actions, regions, state and coverage. Filters precede max_controls. Reads live by default. Pass snapshot_id to describe that exact cached frame without contacting the device. An expired ID returns STALE_SNAPSHOT."""
         if not 1 <= max_controls <= 400:
             raise ValueError("max_controls must be between 1 and 400")
         return controller.ui_describe(max_controls=max_controls, role=role, region=region,
-                                      include_containers=include_containers)
+                                      include_containers=include_containers, snapshot_id=snapshot_id)
 
     @tool
     def ui_query(role: Optional[str] = None, label_contains: Optional[str] = None,
                  text_contains: Optional[str] = None, semantic_key: Optional[str] = None,
                  region: Optional[str] = None, enabled_only: bool = True,
-                 max_results: int = 25) -> dict[str, Any]:
-        """Find controls by OS-derived semantics instead of coordinates or pixels. Filter by role (button/text_input/toggle/tab/nav_back/nav_close/list_item/search), by label substring, by text substring, by stable semantic_key, or by region. Returns matches with their semantic_key, which stays valid when the layout moves - use it to replay an action on the same control later without storing a tap position."""
+                 max_results: int = 25, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+        """Find controls by role, label, text, semantic_key or region. Reads live by default. Pass snapshot_id to search that exact cached frame with zero device reads. Returns age_ms for a cached read or STALE_SNAPSHOT if expired. Actions always resolve live."""
         if not 1 <= max_results <= 500:
             raise ValueError("max_results must be between 1 and 500")
         return controller.ui_query(role=role, label_contains=label_contains,
                                    text_contains=text_contains, semantic_key=semantic_key,
                                    region=region, enabled_only=enabled_only,
-                                   max_results=max_results)
+                                   max_results=max_results, snapshot_id=snapshot_id)
 
     @tool
     def element_action(selector: Selector, action: str = "tap", value: str = "", timeout: float = 3,
                        return_ui: bool = False, duration_ms: int = 600, press_enter: bool = False) -> dict[str, Any]:
-        """Act on exactly one matching element: tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read. Ambiguous/stale/disabled targets fail explicitly. Returns a compact ack, not a tree: set return_ui=true only when the next step needs the whole page, otherwise observe with ui_snapshot(since_snapshot_id=...) and pay only for the delta."""
+        """Act on one matching element with tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read. Ambiguous, stale or disabled targets fail explicitly. return_ui=true adds a page summary. Use ui_snapshot(since_snapshot_id=..., delta_only=True) for just the changes."""
         if not 0 <= timeout <= 300 or not 1 <= duration_ms <= 10000:
             raise ValueError("invalid timeout/duration_ms")
         return controller.element_action(selector, action, value, timeout, return_ui, duration_ms, press_enter)

@@ -101,7 +101,7 @@ act(action="tap", selector={"semantic_key": "com.miui.home|button|天气"})
 #     "snapshot_id": "...", "current_package": "..."}
 ```
 
-Observation reuses the snapshot already cached from the caller's last look, so reporting what changed costs **one** capture, not two. There is no separate "now perceive again" step to forget.
+With observation enabled, the live frame used to resolve a selector also serves as the comparison baseline. `act(return_controls=12, ...)` includes the next controls from the same frame as the effect. For a manual page change, use `ui_snapshot(since_snapshot_id=..., delta_only=True, sync_ms=500)`. See [live reads and pinned queries](docs/ADAPTIVE-SEMANTICS.md#live-reads-and-pinned-queries).
 
 ### 3. Learning — `src/probe_engine.py` + `src/control_memory.py`
 
@@ -319,7 +319,22 @@ This project automates **devices you own and control**. It requires root and it 
 
 所以本项目的立场只有三条：**系统说了就照抄，能动手就观察，不知道就说不知道。**
 
-### 实测性能
+### 跟随手动操作和页面变化
+
+| 场景 | 调用示例 | 返回结果 |
+|---|---|---|
+| 读取当前页面 | `ui_describe(max_controls=20)` | 当前控件和 `snapshot_id`，先筛选再截断 |
+| 继续查询刚才的页面 | `ui_query(snapshot_id=sid, role="button")` | 从指定快照查询，返回 `age_ms`，不访问手机 |
+| 等待用户手动切换页面 | `ui_snapshot(since_snapshot_id=sid, delta_only=True, sync_ms=500)` | 首次变化或等待结束时返回差异。基准帧过期则返回完整页面摘要 |
+| 操作并读取下一页 | `act(action="tap", selector={"index": i, "snapshot_id": sid}, return_controls=12)` | 先核对当前页面，再执行一次操作。返回效果和同一帧的 `post_ui.controls` |
+
+`sid` 和 `i` 分别取自上一次读屏的 `snapshot_id` 和目标控件的 `index`。如果用户可能同时操作手机，也可以为语义选择器附加 `snapshot_id`。遇到 `STALE_SNAPSHOT` 时重新读取页面并确认目标。遇到 `OBSERVATION_FAILED` 时动作已执行，先核实手机状态，避免重复提交。
+
+`act` 默认在首次回读仍未变化时继续观察，轮询窗口为 250 毫秒。`sync_ms=0` 只读一次，最大值为 5000。首个变化可能是焦点切换或动画开始。需要确认加载完成时，使用 `wait_for_condition` 等待目标控件出现或页面稳定。已经开始的设备读取可能超过轮询窗口。
+
+本轮在小米 2210132C 的同一静态页面上通过 ToolGate 进行只读复测。页面含 21 个节点，预热后 `ui_snapshot` 往返中位数从 245.5 降到 106.5 毫秒，`ui_describe` 从 256 降到 116 毫秒，`act(action="read")` 从 441 降到 126 毫秒。[测试条件和异常记录](docs/ADAPTIVE-SEMANTICS.md#live-reads-and-pinned-queries)。
+
+### 历史实测性能
 
 | 操作 | 改造前 | 改造后 |
 |---|---|---|
@@ -337,7 +352,7 @@ This project automates **devices you own and control**. It requires root and it 
 ### 三层结构
 
 1. **感知** —— 一次 dump 变成有类型的控件：`role`、带来源标注的 `label`（`text`/`desc`/`hint`/`resource_name`）、`actions`、不含坐标的稳定身份 `semantic_key`、`region`，以及标明"这是系统说的还是我推的"的 `interactive_source`。2000 个节点 **51.1 ms**。
-2. **行动** —— `act()` 一次往返就同时返回"做了什么"和"结果是什么"，观察复用上一帧缓存，只多花一次截图。
+2. **行动** —— `act()` 用实时定位目标的那一帧作为差分基准。需要下一页控件时可传 `return_controls`，复用操作后的同一帧。
 3. **学习** —— `learn()` 专门对付系统不肯命名的控件：挑最该学的一个，危险词（删除/支付/退出登录/卸载/密码框）直接拒绝并记录，点它、比对前后、按 `(包名, Activity, 控件身份)` 落盘。下次 `ui_describe` 就以 `learned_effect` 带出来。2000×2000 节点比对 **9.45 ms**。
 
 ### 安全与边界

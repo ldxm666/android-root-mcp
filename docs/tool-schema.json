@@ -1,6 +1,6 @@
 {
   "server": "android-root-mcp",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "tool_count": 57,
   "tools": [
     {
@@ -258,7 +258,7 @@
           },
           "return_ui_after": {
             "default": false,
-            "description": "点击后是否附带完整新界面 UI 树。默认 False——这次重抓是全流程里最贵的一步（全树约 200ms + 大量上下文）；连续点击时保持 False，需要看变化用 ui_snapshot(since_snapshot_id=...) 只取差异",
+            "description": "点击后是否附带新界面 UI 摘要。需要增量时用 ui_snapshot(since_snapshot_id=..., delta_only=True)",
             "title": "Return Ui After",
             "type": "boolean"
           }
@@ -343,7 +343,7 @@
           },
           "return_ui_after": {
             "default": false,
-            "description": "输入后是否附带完整 UI 树。默认 False——每次重抓全树约 200ms 并吃掉大量上下文；要看结果用 ui_snapshot(since_snapshot_id=...) 只取差异",
+            "description": "输入后是否附带 UI 摘要。需要增量时用 ui_snapshot(since_snapshot_id=..., delta_only=True)",
             "title": "Return Ui After",
             "type": "boolean"
           }
@@ -1168,7 +1168,7 @@
     },
     {
       "name": "ui_snapshot",
-      "description": "Fresh semantic UI snapshot with stable document-order indices and snapshot_id. Supply since_snapshot_id for added/removed/changed nodes; compact omits the full element array.",
+      "description": "Read a live UI frame. With since_snapshot_id, sync_ms (0..5000) polls until the first change and delta_only skips the full summary and elements. Expired baseline returns a fresh page. Diffs cover the entire tree. compact hides the full elements array.",
       "inputSchema": {
         "properties": {
           "only_interactive": {
@@ -1207,6 +1207,16 @@
             "default": true,
             "title": "Compact",
             "type": "boolean"
+          },
+          "delta_only": {
+            "default": false,
+            "title": "Delta Only",
+            "type": "boolean"
+          },
+          "sync_ms": {
+            "default": 0,
+            "title": "Sync Ms",
+            "type": "integer"
           }
         },
         "title": "ui_snapshotArguments",
@@ -1528,7 +1538,7 @@
     },
     {
       "name": "act",
-      "description": "One human-shaped verb: perform an interaction AND report what changed, in a single round trip. action = tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key. Target a control with `selector` (supports role, label_contains, semantic_key, text, resource_id - semantic addressing needs no coordinates) or pass x/y; `scroll` and `key` also work without a selector (and `scroll` with a selector scrolls inside that container's bounds). Set press_enter=true for search/submit after text input; optional settle_ms waits before observing animations. Returns `effect`, a plain sentence describing what actually happened plus the new snapshot_id.",
+      "description": "Perform tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read/scroll/key once. Use a selector (role, label_contains, semantic_key, text, resource_id) or x/y. read/check/uncheck require a selector. Scroll within a selected container or globally. press_enter submits text. With observe, settle_ms delays sampling and sync_ms (0..5000) polls for the first change, 0 samples once. Returns effect and snapshot_id. return_controls=1..100 adds post_ui from that frame. Never replay on OBSERVATION_FAILED.",
       "inputSchema": {
         "$defs": {
           "Selector": {
@@ -1894,6 +1904,16 @@
             "default": 0,
             "title": "Settle Ms",
             "type": "integer"
+          },
+          "sync_ms": {
+            "default": 250,
+            "title": "Sync Ms",
+            "type": "integer"
+          },
+          "return_controls": {
+            "default": 0,
+            "title": "Return Controls",
+            "type": "integer"
           }
         },
         "title": "actArguments",
@@ -1947,7 +1967,7 @@
     },
     {
       "name": "ui_describe",
-      "description": "Read the screen as CONTROLS, not pixels. Each tappable/viewable element is described from what Android itself reports - view class, resource-id name, accessibility description, supported action flags - never from OCR or vision. Returns a one-line summary, an ordered control list with role/label/actions/state, screen structure (top bar, bottom nav, dialogs, scroll containers, primary action), and a coverage line telling you how much the OS actually named. Prefer this over screenshots for understanding a screen.",
+      "description": "Read OS-reported controls, roles, labels, actions, regions, state and coverage. Filters precede max_controls. Reads live by default. Pass snapshot_id to describe that exact cached frame without contacting the device. An expired ID returns STALE_SNAPSHOT.",
       "inputSchema": {
         "properties": {
           "max_controls": {
@@ -1983,6 +2003,18 @@
             "default": false,
             "title": "Include Containers",
             "type": "boolean"
+          },
+          "snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Snapshot Id"
           }
         },
         "title": "ui_describeArguments",
@@ -1996,7 +2028,7 @@
     },
     {
       "name": "ui_query",
-      "description": "Find controls by OS-derived semantics instead of coordinates or pixels. Filter by role (button/text_input/toggle/tab/nav_back/nav_close/list_item/search), by label substring, by text substring, by stable semantic_key, or by region. Returns matches with their semantic_key, which stays valid when the layout moves - use it to replay an action on the same control later without storing a tap position.",
+      "description": "Find controls by role, label, text, semantic_key or region. Reads live by default. Pass snapshot_id to search that exact cached frame with zero device reads. Returns age_ms for a cached read or STALE_SNAPSHOT if expired. Actions always resolve live.",
       "inputSchema": {
         "properties": {
           "role": {
@@ -2068,6 +2100,18 @@
             "default": 25,
             "title": "Max Results",
             "type": "integer"
+          },
+          "snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Snapshot Id"
           }
         },
         "title": "ui_queryArguments",
@@ -2081,7 +2125,7 @@
     },
     {
       "name": "element_action",
-      "description": "Act on exactly one matching element: tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read. Ambiguous/stale/disabled targets fail explicitly. Returns a compact ack, not a tree: set return_ui=true only when the next step needs the whole page, otherwise observe with ui_snapshot(since_snapshot_id=...) and pay only for the delta.",
+      "description": "Act on one matching element with tap/long_click/double_click/set_text/append_text/clear/check/uncheck/read. Ambiguous, stale or disabled targets fail explicitly. return_ui=true adds a page summary. Use ui_snapshot(since_snapshot_id=..., delta_only=True) for just the changes.",
       "inputSchema": {
         "$defs": {
           "Selector": {
