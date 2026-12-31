@@ -105,7 +105,7 @@ New-Item -ItemType Directory -Path $outDir | Out-Null
 New-Item -ItemType Directory -Path $dexDir | Out-Null
 
 Write-Host "compiling..."
-& $javac --release 8 -nowarn -cp $androidJar -d $outDir $src
+& $javac --release 8 -encoding UTF-8 -nowarn -cp $androidJar -d $outDir $src
 if ($LASTEXITCODE -ne 0) { Fail "javac failed" }
 
 $classes = Get-ChildItem $outDir -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
