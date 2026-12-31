@@ -195,6 +195,7 @@ class AdvancedAndroidController(AutomationMixin, DataMixin, DeviceOpsMixin, Jobs
         if self._device_timeout_available:
             payload = f"timeout -s KILL {timeout:.3f} " + payload
         wrapper = (
+            "stty -onlcr 2>/dev/null\n"
             "umask 077\n" + payload + f" 2>{qe}\n"
             "mcp_rc=$?\n"
             f"printf '\\n{token}:RC:%s\\n' \"$mcp_rc\"\n"
