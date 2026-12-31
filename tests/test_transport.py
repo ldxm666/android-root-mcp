@@ -76,3 +76,29 @@ def test_binary_shell_missing_trailer_is_not_success(controller, monkeypatch):
     monkeypatch.setattr(controller, "adb_result", adb)
     result = controller.shell_result("cat protected", root=True, binary=True)
     assert not result.success and "trailer" in result.error
+
+
+def test_binary_shell_onlcr_does_not_break_trailer_or_payload(controller, monkeypatch):
+    import base64
+    import re
+    from pathlib import Path
+
+    from src.transport import CommandResult
+    payload = b"\x00\nline2\n"
+    stderr = b"warning: line1\nline2\n"
+
+    def adb(args, **kwargs):
+        assert args[0] == "exec-out"
+        script = args[1]
+        token = re.search(r"__MCP_BINARY_[0-9a-f]+__", script).group()
+        wire = payload + f"\n{token}:RC:0\n".encode() + base64.b64encode(stderr) + f"\n{token}:END\n".encode()
+        # Simulate a su PTY with onlcr enabled unless the wrapper disables it.
+        if "stty -onlcr" not in script:
+            wire = wire.replace(b"\n", b"\r\n")
+        Path(kwargs["output_file"]).write_bytes(wire)
+        return CommandResult([], 0)
+
+    monkeypatch.setattr(controller, "adb_result", adb)
+    result = controller.shell_result("binary command", root=True, binary=True)
+    assert result.success and result.exit_code == 0
+    assert result.stdout == payload and result.stderr == stderr
